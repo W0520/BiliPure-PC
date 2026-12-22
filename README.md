@@ -1,5 +1,9 @@
 # BiliPure PC
 
+<p align="center">
+  <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
+</p>
+
 轻量纯净、无广告的 **Bilibili（哔哩哔哩）第三方 Windows 桌面客户端**（本仓库仅作 **Release 二进制发布与 Issue 问题反馈页**，不含源码）。
 
 > **重要下载与校验信息（v0.3.0 公测版）**
