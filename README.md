@@ -8,7 +8,7 @@
 
 > **重要下载与校验信息（v0.3.0 公测版）**
 > - **GitHub Releases 下载**：https://github.com/W0520/BiliPure-PC/releases/latest
-> - **国内网盘分流（123云盘，永久有效 · 免提取码）**：https://1842721702.share.123pan.cn/123pan/bHzuTd-BLtI3
+> - **国内网盘分流（123云盘，永久有效 · 提取码 `gb04`）**：https://1842721702.share.123pan.cn/123pan/bHzuTd-xuHJ3?pwd=gb04
 > - **安全扫描报告（VirusTotal）**：[待上传补扫后更新]（当前文件 SHA-256 预查：`https://www.virustotal.com/gui/file/f2c4543a15a37d29b61c5927ea023b8e9a2278a584a42e7e760ff6bbabb96ef7`）
 > - **压缩包 SHA-256**：`F2C4543A15A37D29B61C5927EA023B8E9A2278A584A42E7E760FF6BBABB96EF7`
 > - **问题反馈（Issues）**：https://github.com/W0520/BiliPure-PC/issues （反馈 Bug 请附设置页「关于与排障」导出的**脱敏诊断信息**）
