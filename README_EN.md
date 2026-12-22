@@ -8,7 +8,7 @@ A lightweight, clean, ad-free **unofficial third-party Bilibili desktop client f
 
 > **Download & Verification (v0.3.1 Public Beta)**
 > - **GitHub Releases**: https://github.com/W0520/BiliPure-PC/releases/latest
-> - **China Mirror (123Pan, permanent, passcode: `gb04`, currently v0.3.0 backup — use GitHub Releases above for latest)**: https://1842721702.share.123pan.cn/123pan/bHzuTd-xuHJ3?pwd=gb04
+> - **China Mirror (123Pan, permanent, passcode: `gb04`)**: https://1842721702.share.123pan.cn/123pan/bHzuTd-0UUJ3?pwd=gb04
 > - **VirusTotal Scan Report**: [Pending upload / scan update] (SHA-256 lookup: `https://www.virustotal.com/gui/file/a96d0f40ce34234333f3f90fb74ebaa3cd1c6d03ff9e4058b89b3904cbec81c8`)
 > - **ZIP SHA-256**: `A96D0F40CE34234333F3F90FB74EBAA3CD1C6D03FF9E4058B89B3904CBEC81C8`
 > - **Bug Reports / Issues**: https://github.com/W0520/BiliPure-PC/issues (Please attach the **redacted diagnostic report** exported from `Settings → About & Troubleshooting`.)
