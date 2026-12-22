@@ -9,7 +9,7 @@
 > **重要下载与校验信息（v0.3.1 公测版）**
 > - **GitHub Releases 下载**：https://github.com/W0520/BiliPure-PC/releases/latest
 > - **国内网盘分流（123云盘，永久有效 · 提取码 `gb04`）**：https://1842721702.share.123pan.cn/123pan/bHzuTd-0UUJ3?pwd=gb04
-> - **安全扫描报告（VirusTotal）**：[待上传补扫后更新]（当前文件 SHA-256 预查：`https://www.virustotal.com/gui/file/a96d0f40ce34234333f3f90fb74ebaa3cd1c6d03ff9e4058b89b3904cbec81c8`）
+> - **安全扫描报告（VirusTotal）**：**0 / 68 零检出**（68 家安全引擎全通过）— https://www.virustotal.com/gui/file/a96d0f40ce34234333f3f90fb74ebaa3cd1c6d03ff9e4058b89b3904cbec81c8
 > - **压缩包 SHA-256**：`A96D0F40CE34234333F3F90FB74EBAA3CD1C6D03FF9E4058B89B3904CBEC81C8`
 > - **问题反馈（Issues）**：https://github.com/W0520/BiliPure-PC/issues （反馈 Bug 请附设置页「关于与排障」导出的**脱敏诊断信息**）
 > - **授权与 SmartScreen 提示**：**暂未开源，仅免费二进制分发，禁止二次打包篡改或商业倒卖。** 本公测包未购买商业 EV 代码签名证书，首次运行如触发 Windows SmartScreen 蓝色提示，请核对上方 SHA-256 后点击 **「更多信息」→「仍要运行」**。
