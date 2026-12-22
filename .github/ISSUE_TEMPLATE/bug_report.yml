@@ -1,0 +1,35 @@
+name: "Bug 反馈 / Bug Report"
+description: "反馈程序崩溃、播放异常、界面错位或功能失效 / Report a crash, playback error, or UI bug"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！如果你是通过应用内「反馈 Bug」按钮跳转过来的，下方版本与脱敏诊断信息已自动填入；请补充简短的复现步骤即可。
+        Thanks for reporting! If opened from the app, version & redacted diagnostics are pre-filled below.
+  - type: input
+    id: version
+    attributes:
+      label: "客户端版本 / App Version"
+      placeholder: "例如 v0.3.1"
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: "问题描述与复现步骤 / Description & Steps to Reproduce"
+      placeholder: |
+        1. 打开了哪个页面或视频（可选）...
+        2. 点击了什么操作...
+        3. 实际出现了什么异常...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "脱敏诊断信息 / Redacted Diagnostic Info"
+      description: "可在应用内「设置 → 关于与排障」一键复制或导出（已自动剔除 Cookie、Key 与用户名路径）"
+      render: text
+    validations:
+      required: false
