@@ -18,8 +18,8 @@ A lightweight, clean, ad-free **unofficial third-party Bilibili desktop client f
 
 | File | Size | SHA-256 |
 | :--- | :--- | :--- |
-| `bilipure-pc.exe` | `37,976,701` bytes (`36.22 MB`) | `F9D7B5D11C6CADDA54940502AC631E5054CB0223A2465DD05A91EB8526CF6D65` |
-| `BiliPure-PC-v0.3.2-win64-portable.zip` | `11,199,866` bytes (`10.68 MB`) | `BDC7093216B2DDD587328CF120ED50A6B17E1DB5227698134789E30B17A81710` |
+| `bilipure-pc.exe` | `37,904,492` bytes (`36.15 MB`) | `E38DD437D724209866CFF260676F9852578EFB9B0644EF723BA0C0FD3121A6C6` |
+| `BiliPure-PC-v0.3.2-win64-portable.zip` | `11,179,802` bytes (`10.66 MB`) | `8BC7FB6199FCCBB2EFD20DE90EE3230E9C0FE8D5411B912FFFCE586BD113834E` |
 
 ---
 
@@ -35,10 +35,10 @@ Focused on **workflow efficiency, personalization, and manual hot updates** — 
 
 - **Multi-level Settings Navigation**: Reorganized into **5 collapsible groups / 13 subsections** with a dual-pane layout, real-time keyword search, and breadcrumb navigation.
 - **Hover Profile Submenus & Space Tabs**: Hover the left-rail avatar to reveal a profile card (with anti-flicker hover bridge); Following / Followers / Dynamics support hover submenu previews and one-click jumps to the matching Space tabs (**Submissions / Dynamics / Following / Followers**).
-- **Customizable Bilibili-default Hotkeys + Desktop Global Toggle**: Supports **21 remappable player actions**, strictly aligned with Bilibili defaults (`Space` Play/Pause, `[`/`]` Previous/Next Part with Chinese IME `【`/`】` compatibility), plus a one-click `页内热键 / 桌面全局` switch in the title bar so you can control playback from anywhere on the desktop and switch back instantly when typing.
+- **Customizable Bilibili-default Hotkeys + Desktop Global Toggle**: Supports **21 remappable player actions**, strictly aligned with Bilibili defaults (`Space` Play/Pause, `[` / `]` Previous/Next Part with Chinese IME `【` / `】` compatibility), plus a one-click `页内热键 / 桌面全局` switch in the title bar so you can control playback from anywhere on the desktop and switch back instantly when typing.
 - **Custom Sidebar Shortcuts**: Pin favorite pages, creators (UID), search keywords, or video URLs to the left sidebar under `Settings → General & Appearance`, with drag-and-drop reordering and optional modifier hotkeys.
 - **Opt-in Manual Check & One-Click Hot Update**: Added `Settings → Data & About → 版本更新`, strictly on-demand when you click check. Includes **GitHub API + Web Releases dual-source fallback** and system proxy support (mitigating `HTTP 504` timeouts), strict host allowlist & magic-byte verification, and in-place overwrite & restart (preserving all local settings and login state).
-- **Dark-Theme & UI Fixes**: Fixed transparent popover backgrounds on avatar hover cards, secondary submenus, and feedback popovers in dark theme; moved build-version info exclusively into the Updates subsection.
+- **Single-Instance Wake Lock & Dark-Theme Fixes**: Added a **Windows single-instance wake lock** so re-launching brings the existing tray/background window to the foreground instead of spawning duplicates; fixed transparent popover backgrounds on avatar hover cards, secondary submenus, and feedback popovers in dark theme, and moved build-version info exclusively into the Updates subsection.
 
 ## Key Features (Architecture & Privacy)
 
