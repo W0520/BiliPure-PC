@@ -18,8 +18,8 @@ A lightweight, clean, ad-free **unofficial third-party Bilibili desktop client f
 
 | File | Size | SHA-256 |
 | :--- | :--- | :--- |
-| `bilipure-pc.exe` | `37,904,492` bytes (`36.15 MB`) | `E38DD437D724209866CFF260676F9852578EFB9B0644EF723BA0C0FD3121A6C6` |
-| `BiliPure-PC-v0.3.2-win64-portable.zip` | `11,179,802` bytes (`10.66 MB`) | `8BC7FB6199FCCBB2EFD20DE90EE3230E9C0FE8D5411B912FFFCE586BD113834E` |
+| `bilipure-pc.exe` | `37,963,840` bytes (`36.21 MB`) | `4B291602B15A1ECD8BEB8A88FCB15382FC17D37BB9ACD040CF0206791CA95D3F` |
+| `BiliPure-PC-v0.3.2-win64-portable.zip` | `11,199,137` bytes (`10.68 MB`) | `6DE450B8C2BFCA7C94ABE0C39CEC1F74EBC34BCAF280CABD19460F9B76BF9383` |
 
 ---
 
@@ -39,6 +39,7 @@ Focused on **workflow efficiency, personalization, and manual hot updates** — 
 - **Custom Sidebar Shortcuts**: Pin favorite pages, creators (UID), search keywords, or video URLs to the left sidebar under `Settings → General & Appearance`, with drag-and-drop reordering and optional modifier hotkeys.
 - **Opt-in Manual Check & One-Click Hot Update**: Added `Settings → Data & About → 版本更新`, strictly on-demand when you click check. Includes **GitHub API + Web Releases dual-source fallback** and system proxy support (mitigating `HTTP 504` timeouts), strict host allowlist & magic-byte verification, and in-place overwrite & restart (preserving all local settings and login state).
 - **Single-Instance Wake Lock & Dark-Theme Fixes**: Added a **Windows single-instance wake lock** so re-launching brings the existing tray/background window to the foreground instead of spawning duplicates; fixed transparent popover backgrounds on avatar hover cards, secondary submenus, and feedback popovers in dark theme, and moved build-version info exclusively into the Updates subsection.
+- **Frameless Maximize Taskbar Fix**: Fixed frameless window maximize covering the Windows taskbar and removed remaining dark-theme translucent popover styles.
 
 ## Key Features (Architecture & Privacy)
 
