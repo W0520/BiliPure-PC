@@ -12,6 +12,20 @@
 
 ---
 
+## 界面预览
+
+> 以下截图均采集自纯离线 `?mock=1` 沙盒演示模式（1280×760），不含任何真实账号、Cookie、观看历史或第三方版权封面。
+
+| 推荐首页（经典粉白浅色） | 播放页（官方暗夜深色 · 字幕文稿面板） |
+| :---: | :---: |
+| ![推荐首页（浅色 Mock 模式）](./docs/screenshots/home-light.png) | ![播放页字幕文稿（深色 Mock 模式）](./docs/screenshots/player-subtitles-dark.png) |
+
+| 设置与净化中心（5 大分组 / 13 子菜单 · DPAPI 与脱敏诊断） |
+| :---: |
+| ![设置与净化中心（深色 Mock 模式）](./docs/screenshots/settings-dark.png) |
+
+---
+
 ## 核心特性
 
 1. **轻量 Tauri 2 桌面播放体验**
@@ -82,6 +96,8 @@ bilipure-pc/
 ├── README.md                   # 中文说明文档
 ├── README_EN.md                # 英文说明文档
 ├── THIRD_PARTY_NOTICES.md      # 全部前端与 Rust 第三方依赖声明
+├── docs/
+│   └── screenshots/            # 纯离线 ?mock=1 沙盒演示截图
 ├── index.html
 ├── package.json
 ├── package-lock.json
@@ -206,7 +222,7 @@ cargo test
 
 ## 已知限制、版本说明与第三方组件
 
-1. **版本说明**：当前已发布的最新二进制 Release 为 **`v0.5.0`**（[Releases](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0)）；`main` 分支源码在此基础上已合入 **Whisper 404 接口提示人性化与音频直连回退优化**（将于下个版本一并打包发布）。
+1. **版本说明与校验**：当前已发布的最新二进制 Release 为 **`v0.5.0`**（[Releases](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0)）；`main` 分支源码在此基础上已合入 **Whisper 404 接口提示人性化与音频直连回退优化**（将于下个版本一并打包发布）。当前 `v0.5.0` 安装包校验请以 GitHub Release 页面公布的精确 SHA-256 为准（本 README 未挂载任何旧版 VirusTotal / 123云盘 链接；后续如补录 `v0.5.0` 第三方扫描与分流链接，将在对应 Release 与文档中更新）。
 2. **高画质与版权限制**：`1080P60`、`4K` 等画质及区域版权/付费/DRM 内容受平台接口与账号真实权限约束，本软件不提供任何破解或绕过能力。
 3. **第三方开源组件**：详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 4. **参与贡献**：欢迎在遵守本项目边界前提下提交 Issue 或 PR，详情见 [CONTRIBUTING.md](./CONTRIBUTING.md)。

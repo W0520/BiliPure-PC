@@ -10,6 +10,18 @@ A lightweight, unofficial **Bilibili desktop client for Windows**, built with **
 > - **Platform Boundaries**: Does **not** bypass, crack, or unlock VIP/paid courses, regional restrictions, or commercial DRM. Stream quality and access strictly follow your own account permissions.
 > - **Non-Commercial**: Free, no ads, no donation links, no forced login wall, and no silent telemetry.
 
+## Screenshots
+
+> All screenshots below are captured from the offline `?mock=1` sandbox mode (1280×760) with zero real accounts, cookies, watch history, or third-party copyrighted artwork.
+
+| Home Feed (Classic Light Theme) | Player & Subtitle Transcript (Dark Theme) |
+| :---: | :---: |
+| ![Home Feed Light Mock Mode](./docs/screenshots/home-light.png) | ![Player Subtitles Dark Mock Mode](./docs/screenshots/player-subtitles-dark.png) |
+
+| Settings & Diagnostics (5 Groups / 13 Sections · DPAPI & Redacted Export) |
+| :---: |
+| ![Settings Dark Mock Mode](./docs/screenshots/settings-dark.png) |
+
 ## Key Features
 
 - **Desktop Playback**: Frameless top bar, route history stack, local HTTP Range 206 proxy with `dashjs` playback, Protobuf danmaku renderer, draggable in-app mini-player, and Windows SMTC (`MediaSession`) integration.
@@ -53,6 +65,6 @@ powershell -ExecutionPolicy Bypass -File .\build-gnu.ps1
 
 ## Documentation & Notices
 
-- Version: `0.5.0` — the latest published binary release is [`v0.5.0`](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0). The `main` branch additionally includes Whisper 404 friendly error messaging and direct audio fallback improvements, which will be bundled in the next release.
+- Version: `0.5.0` — the latest published binary release is [`v0.5.0`](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0). The `main` branch additionally includes Whisper 404 friendly error messaging and direct audio fallback improvements, which will be bundled in the next release. For `v0.5.0` integrity verification, please rely on the exact SHA-256 published on the GitHub Release page (no legacy `v0.3.1` VirusTotal or 123pan links are listed in this README).
 - Contributing: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - Third-Party Notices: [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)
