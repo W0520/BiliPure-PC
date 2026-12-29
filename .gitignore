@@ -1,0 +1,41 @@
+# 依赖与构建缓存
+node_modules/
+dist/
+.vite-tmp/
+node_modules/.vite/
+node_modules/.vitest-cache/
+
+# Tauri / Rust 构建产物
+src-tauri/target/
+src-tauri/gen/schemas/
+release-dist/
+*.pdb
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+yarn-error.log*
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 敏感配置与本地运行数据
+.env
+.env.*
+!.env.example
+*cookies*.json
+*local_data*.json
+*token*.json
+*.db
+*.sqlite
+*.sqlite*
+
+# 测试/本地下载音视频与归档包
+downloads/
+*.mp4
+*.m4s
+*.flv
+*.mkv
+*.7z
+*.zip

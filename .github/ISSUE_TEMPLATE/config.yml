@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: README 说明与常见问题
+    url: https://github.com/W0520/BiliPure-PC#readme
+    about: 提交前请先阅读功能说明、隐私机制与已知限制

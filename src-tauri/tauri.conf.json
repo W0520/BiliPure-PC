@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BiliPure PC",
+  "version": "0.5.0",
+  "identifier": "com.bilipure.pc",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "BiliPure PC",
+        "width": 1280,
+        "height": 760,
+        "minWidth": 960,
+        "minHeight": 600,
+        "decorations": false,
+        "resizable": true,
+        "center": true,
+        "visible": false,
+        "transparent": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests --no-proxy-server"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://tauri.localhost https://tauri.localhost http://127.0.0.1:* data: blob:; media-src 'self' http://127.0.0.1:* blob: data:; img-src 'self' http://127.0.0.1:* https: http: data: blob:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ipc: http://ipc.localhost https://ipc.localhost https://static.geetest.com https://api.geetest.com https://static.geevisit.com https://api.geevisit.com blob: data:; worker-src 'self' blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://static.geetest.com https://api.geetest.com https://static.geevisit.com https://api.geevisit.com blob:; style-src 'self' 'unsafe-inline' https://static.geetest.com https://api.geetest.com https://static.geevisit.com https://api.geevisit.com;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+name: 功能建议
+description: 提出合理的体验改进或新功能建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提示：本项目为个人业余项目，不承诺开发排期；**不接受**破解会员/付费课/DRM 或引入遥测/广告类建议。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 建议概述
+      placeholder: 清晰描述你希望增加或改进的功能
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与原因
+      placeholder: 该功能可以解决什么问题？
+    validations:
+      required: true

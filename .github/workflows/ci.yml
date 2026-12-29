@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend Checks & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+      - run: npm run test:sponsor
+      - run: npm run build
+
+  rust-test:
+    name: Rust Unit Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Ensure frontendDist directory exists
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path dist | Out-Null
+      - name: Run cargo test
+        working-directory: src-tauri
+        run: cargo test --locked
