@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: W0520.BiliPurePC
+PackageVersion: <VERSION>
+PackageLocale: en-US
+Publisher: W0520
+PublisherUrl: https://github.com/W0520
+PublisherSupportUrl: https://github.com/W0520/BiliPure-PC/issues
+PackageName: BiliPure PC
+PackageUrl: https://github.com/W0520/BiliPure-PC
+License: GPL-3.0-only
+LicenseUrl: https://github.com/W0520/BiliPure-PC/blob/main/LICENSE
+ShortDescription: Lightweight unofficial Bilibili desktop client for Windows built with Tauri 2 and React.
+Description: >-
+  BiliPure PC is a free, open-source, unofficial Bilibili desktop client for Windows
+  built with Tauri 2 (Rust), React 18, and TypeScript. It focuses on clean playback,
+  60fps Canvas danmaku, interactive subtitles and timeline bookmarks, pure live streaming,
+  optional BYOK AI/Whisper assistance, and Windows DPAPI local credential encryption with
+  zero silent telemetry.
+Moniker: bilipure-pc
+Tags:
+  - bilibili
+  - video
+  - desktop-client
+  - tauri
+  - danmaku
+  - open-source
+ReleaseNotesUrl: https://github.com/W0520/BiliPure-PC/releases/tag/v<VERSION>
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

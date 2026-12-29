@@ -1,0 +1,251 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release (false = dry run, upload workflow artifacts only)"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build NSIS & Portable Package (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Verify version consistency
+        id: meta
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Get-Content -LiteralPath "package.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $pkgVer = [string]$pkg.version
+
+          $tauriConf = Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $tauriVer = [string]$tauriConf.version
+
+          $cargoText = Get-Content -LiteralPath "src-tauri/Cargo.toml" -Raw -Encoding UTF8
+          if ($cargoText -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse [package].version from src-tauri/Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+
+          Write-Host "package.json version:            $pkgVer"
+          Write-Host "src-tauri/Cargo.toml version:    $cargoVer"
+          Write-Host "src-tauri/tauri.conf.json ver:   $tauriVer"
+
+          if (($pkgVer -ne $cargoVer) -or ($pkgVer -ne $tauriVer)) {
+            throw "Version mismatch across package.json ($pkgVer), Cargo.toml ($cargoVer), and tauri.conf.json ($tauriVer)."
+          }
+
+          if ("${{ github.event_name }}" -eq "push") {
+            $tagName = "${{ github.ref_name }}"
+            $tagVer = $tagName -replace '^[vV]', ''
+            Write-Host "git tag version:                 $tagVer (from $tagName)"
+            if ($tagVer -ne $pkgVer) {
+              throw "Tag version ($tagVer) does not match project version ($pkgVer)."
+            }
+          }
+
+          "version=$pkgVer" >> $env:GITHUB_OUTPUT
+          "tag=v$pkgVer" >> $env:GITHUB_OUTPUT
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Frontend typecheck, unit tests, and sponsor tests
+        run: |
+          npm run typecheck
+          npm run test
+          npm run test:sponsor
+
+      - name: Ensure frontendDist directory exists for Rust tests
+        run: New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build Tauri NSIS installer and Release binary
+        run: npx tauri build --bundles nsis
+
+      - name: Assemble 5-file flat portable ZIP and collect NSIS installer
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-artifacts"
+          $stagingDir = "staging-portable"
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          if (Test-Path -LiteralPath $stagingDir) { Remove-Item -LiteralPath $stagingDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+
+          $releaseDir = "src-tauri/target/release"
+          $exePath = Join-Path $releaseDir "bilipure-pc.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Missing release executable: $exePath"
+          }
+
+          $dllPath = Join-Path $releaseDir "WebView2Loader.dll"
+          if (-not (Test-Path -LiteralPath $dllPath)) {
+            Write-Host "WebView2Loader.dll not directly under $releaseDir, searching recursively..."
+            $foundDlls = @(Get-ChildItem -LiteralPath $releaseDir -Recurse -Filter "WebView2Loader.dll" -File -ErrorAction SilentlyContinue)
+            if ($foundDlls.Count -eq 0) {
+              throw "WebView2Loader.dll was not found anywhere under $releaseDir"
+            }
+            $x64Dll = $foundDlls | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+            if ($null -ne $x64Dll) {
+              $dllPath = $x64Dll.FullName
+            } else {
+              $dllPath = $foundDlls[0].FullName
+            }
+          }
+          Write-Host "Using WebView2Loader.dll from: $dllPath"
+
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $stagingDir "bilipure-pc.exe") -Force
+          Copy-Item -LiteralPath $dllPath -Destination (Join-Path $stagingDir "WebView2Loader.dll") -Force
+          Copy-Item -LiteralPath "run-bilipure.bat" -Destination (Join-Path $stagingDir "run-bilipure.bat") -Force
+          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stagingDir "README.md") -Force
+          Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination (Join-Path $stagingDir "THIRD_PARTY_NOTICES.md") -Force
+
+          $zipName = "BiliPure-PC-v$ver-win64-portable.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $expectedFiles = @(
+            "README.md",
+            "THIRD_PARTY_NOTICES.md",
+            "WebView2Loader.dll",
+            "bilipure-pc.exe",
+            "run-bilipure.bat"
+          )
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $zip.Dispose()
+          }
+          Remove-Item -LiteralPath $stagingDir -Recurse -Force
+
+          $sortedEntries = @($entries | Sort-Object)
+          Write-Host "Portable ZIP entries ($($sortedEntries.Count)): $($sortedEntries -join ', ')"
+          if (($sortedEntries.Count -ne 5) -or (($sortedEntries -join '|') -ne ($expectedFiles -join '|'))) {
+            throw "Portable ZIP must contain exactly 5 flat root files ($($expectedFiles -join ', ')), got: $($sortedEntries -join ', ')"
+          }
+
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $nsisFiles = @(Get-ChildItem -LiteralPath $nsisDir -Filter "*-setup.exe" -File -ErrorAction Stop)
+          if ($nsisFiles.Count -ne 1) {
+            throw "Expected exactly 1 NSIS *-setup.exe installer under $nsisDir, found $($nsisFiles.Count)."
+          }
+          $setupName = "BiliPure-PC-v$ver-x64-setup.exe"
+          $setupPath = Join-Path $outDir $setupName
+          Copy-Item -LiteralPath $nsisFiles[0].FullName -Destination $setupPath -Force
+          Write-Host "Collected NSIS installer: $($nsisFiles[0].Name) -> $setupName"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-artifacts"
+          $zipName = "BiliPure-PC-v$ver-win64-portable.zip"
+          $setupName = "BiliPure-PC-v$ver-x64-setup.exe"
+
+          $zipItem = Get-Item -LiteralPath (Join-Path $outDir $zipName)
+          $setupItem = Get-Item -LiteralPath (Join-Path $outDir $setupName)
+          $zipHash = (Get-FileHash -LiteralPath $zipItem.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+          $setupHash = (Get-FileHash -LiteralPath $setupItem.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+
+          $lines = @(
+            "# BiliPure PC v$ver SHA-256 checksums",
+            "# $zipName ($($zipItem.Length) bytes)",
+            "# $setupName ($($setupItem.Length) bytes)",
+            "$zipHash  $zipName",
+            "$setupHash  $setupName"
+          )
+          $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path $sumsPath), ($lines -join "`n") + "`n", $utf8NoBom)
+
+          Write-Host "=== SHA256SUMS.txt ==="
+          Write-Host ($lines -join "`n")
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: bilipure-pc-release-artifacts
+          path: release-artifacts/
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.repository }}-${{ github.ref_name }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: bilipure-pc-release-artifacts
+          path: release-artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event_name == 'push' && github.ref_name || needs.build.outputs.tag }}
+          name: BiliPure PC ${{ github.event_name == 'push' && github.ref_name || needs.build.outputs.tag }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          fail_on_published_release: true
+          fail_on_unmatched_files: true
+          body: |
+            > **未签名构建提示 / Unsigned Build Notice**
+            > 当前发布包**尚未进行代码签名**（未获得 SignPath Foundation 或商业 EV 证书）。首次运行时可能触发 Windows SmartScreen 提示，请在运行前核对本页附件 `SHA256SUMS.txt` 中的 SHA-256 校验值。详见 [CODE_SIGNING_POLICY.md](https://github.com/W0520/BiliPure-PC/blob/main/CODE_SIGNING_POLICY.md)。
+            >
+            > Current release binaries are **not code-signed yet**. Windows SmartScreen may show a warning on first launch. Please verify SHA-256 checksums against `SHA256SUMS.txt` before running. See [CODE_SIGNING_POLICY.md](https://github.com/W0520/BiliPure-PC/blob/main/CODE_SIGNING_POLICY.md) for details.
+          files: |
+            release-artifacts/*

@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.10.0.schema.json
+PackageIdentifier: W0520.BiliPurePC
+PackageVersion: <VERSION>
+PackageLocale: zh-CN
+Publisher: W0520
+PublisherUrl: https://github.com/W0520
+PublisherSupportUrl: https://github.com/W0520/BiliPure-PC/issues
+PackageName: BiliPure PC
+PackageUrl: https://github.com/W0520/BiliPure-PC
+License: GPL-3.0-only
+LicenseUrl: https://github.com/W0520/BiliPure-PC/blob/main/LICENSE
+ShortDescription: 轻量、克制的 Bilibili（哔哩哔哩）第三方 Windows 桌面客户端。
+Description: >-
+  BiliPure PC 是一款基于 Tauri 2 (Rust) 与 React 18 构建的开源、免费、非官方 Bilibili
+  Windows 桌面客户端，提供 DASH 播放、60fps Canvas 弹幕、交互式字幕与时间轴笔记、纯净直播间、
+  可选自备密钥（BYOK）AI/Whisper 辅助以及 Windows DPAPI 本地凭据加密，无商业化与静默遥测。
+Tags:
+  - bilibili
+  - 哔哩哔哩
+  - 视频播放器
+  - 桌面客户端
+  - 弹幕
+  - 开源
+ReleaseNotesUrl: https://github.com/W0520/BiliPure-PC/releases/tag/v<VERSION>
+ManifestType: locale
+ManifestVersion: 1.10.0

@@ -63,8 +63,21 @@ $env:BILIPURE_GNU_BASE = "<GNU_TOOLCHAIN_DIR>"
 powershell -ExecutionPolicy Bypass -File .\build-gnu.ps1
 ```
 
+## Code signing policy
+
+> **Current status**: Current beta release binaries are **unsigned** and have **not** yet received a SignPath Foundation certificate. Windows SmartScreen may warn on first launch; please verify SHA-256 checksums published on GitHub Releases before running.
+
+Full details on future signing scope, reproducible GitHub Actions builds, manual approval, MFA requirements, privacy policy, and uninstallation are documented in [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md).
+
+## Repository Layout Highlights
+
+- `.github/workflows/ci.yml` & `.github/workflows/release.yml` — Continuous integration checks and automated Windows NSIS + portable ZIP release pipeline
+- `CODE_SIGNING_POLICY.md` — Bilingual code signing policy prepared for SignPath Foundation
+- `packaging/winget/` & `scripts/render-winget-manifest.ps1` — WinGet 1.10.0 manifest templates and local rendering script (not submitted to `winget-pkgs` yet)
+
 ## Documentation & Notices
 
 - Version: `0.5.0` — the latest published binary release is [`v0.5.0`](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0). The `main` branch additionally includes Whisper 404 friendly error messaging and direct audio fallback improvements, which will be bundled in the next release. For `v0.5.0` integrity verification, please rely on the exact SHA-256 published on the GitHub Release page (no legacy `v0.3.1` VirusTotal or 123pan links are listed in this README).
+- Code Signing Policy: [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)
 - Contributing: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - Third-Party Notices: [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)

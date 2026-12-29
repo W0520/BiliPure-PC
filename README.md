@@ -90,7 +90,12 @@ BiliPure PC 遵循本地优先与最小化出站原则：
 
 ```text
 bilipure-pc/
-├── .github/                    # Issue 模板与 GitHub Actions CI 工作流
+├── .github/
+│   ├── ISSUE_TEMPLATE/         # 双语 Issue 模板
+│   └── workflows/
+│       ├── ci.yml              # 前端检查与 Rust Windows 单测工作流
+│       └── release.yml         # 自动构建 NSIS 安装包、5 文件便携包与 SHA256SUMS
+├── CODE_SIGNING_POLICY.md      # 代码签名政策（SignPath 预备文档，当前未签名）
 ├── CONTRIBUTING.md             # 贡献规范与边界说明
 ├── LICENSE                     # GNU General Public License v3.0 (GPL-3.0-only)
 ├── README.md                   # 中文说明文档
@@ -98,6 +103,8 @@ bilipure-pc/
 ├── THIRD_PARTY_NOTICES.md      # 全部前端与 Rust 第三方依赖声明
 ├── docs/
 │   └── screenshots/            # 纯离线 ?mock=1 沙盒演示截图
+├── packaging/
+│   └── winget/                 # WinGet v1.10.0 清单模板与提交前置说明（未提 PR）
 ├── index.html
 ├── package.json
 ├── package-lock.json
@@ -108,7 +115,8 @@ bilipure-pc/
 ├── vite.config.ts
 ├── build-gnu.ps1               # Windows GNU 工具链构建脚本
 ├── run-bilipure.bat            # 本地编译产物启动脚本
-├── scripts/                    # 回归测试脚本
+├── scripts/                    # 回归测试与打包辅助脚本
+│   ├── render-winget-manifest.ps1
 │   ├── test_danmaku_airdrop.cjs
 │   └── test_sponsor_skip.cjs
 ├── src/
@@ -217,6 +225,14 @@ cargo test
 | `Ctrl+K` | 唤起全局命令面板 |
 | `?` | 打开快捷键速查浮层 |
 | `Esc` | 退出全屏或关闭浮层 |
+
+---
+
+## 代码签名政策
+
+> **当前状态**：当前公测版二进制**尚未获得 SignPath Foundation 或商业 EV 代码签名证书**，所有发布包目前均为未签名状态。首次运行可能触发 Windows SmartScreen 提示，运行前请核对 GitHub Release 附件中的 SHA-256 校验值。
+
+完整的签名范围、GitHub Actions 可验证构建、人工审批、MFA 要求、隐私与系统卸载说明见 [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)。
 
 ---
 

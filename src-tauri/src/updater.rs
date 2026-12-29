@@ -199,6 +199,16 @@ pub fn open_release_url(raw: &str) -> Result<(), String> {
     }
 }
 
+/// 判断 Release 资产文件名是否为安装器/安装包（避免热更新误将安装器覆盖为主程序）
+fn is_installer_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("-setup.exe")
+        || lower.contains("_setup.exe")
+        || lower.contains("installer")
+        || lower.contains(".msi")
+        || lower.contains("bundle")
+}
+
 fn pick_best_asset(assets: &[GithubAssetDto]) -> Option<&GithubAssetDto> {
     assets
         .iter()
@@ -207,14 +217,20 @@ fn pick_best_asset(assets: &[GithubAssetDto]) -> Option<&GithubAssetDto> {
             lower.starts_with("bilipure-pc-") && lower.ends_with("-win64-portable.zip")
         })
         .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".zip")
+                    && !lower.contains("arm64")
+                    && !lower.contains("mac")
+                    && !lower.contains("linux")
+                    && !is_installer_asset_name(&a.name)
+            })
         })
         .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".exe") && !is_installer_asset_name(&a.name)
+            })
         })
 }
 
@@ -920,5 +936,64 @@ mod tests {
         assert!(exe_script.contains("Start-Sleep -Milliseconds 500"));
         assert!(exe_script.contains("bilipure-update.log"));
         assert!(exe_script.contains("-label 'bilipure-pc.exe'"));
+    }
+
+    #[test]
+    fn test_pick_best_asset_skips_nsis_and_msi_installers() {
+        let make_asset = |name: &str| GithubAssetDto {
+            name: name.to_string(),
+            size: 1024,
+            browser_download_url: format!(
+                "https://github.com/W0520/BiliPure-PC/releases/download/v0.6.0/{name}"
+            ),
+        };
+
+        assert!(is_installer_asset_name("BiliPure-PC-v0.6.0-x64-setup.exe"));
+        assert!(is_installer_asset_name("BiliPure-PC-v0.6.0_SETUP.EXE"));
+        assert!(is_installer_asset_name("BiliPure-PC-Installer.exe"));
+        assert!(is_installer_asset_name("BiliPure-PC-v0.6.0-x64.msi"));
+        assert!(is_installer_asset_name("BiliPure-PC-bundle.exe"));
+        assert!(!is_installer_asset_name("bilipure-pc.exe"));
+        assert!(!is_installer_asset_name("BiliPure-PC-v0.5.0-win64-portable.zip"));
+
+        // 场景 1：同时存在 portable ZIP + setup.exe + msi -> 首选 portable ZIP
+        let assets_all = vec![
+            make_asset("BiliPure-PC-v0.6.0-x64-setup.exe"),
+            make_asset("BiliPure-PC-v0.6.0-x64.msi"),
+            make_asset("BiliPure-PC-v0.6.0-win64-portable.zip"),
+        ];
+        assert_eq!(
+            pick_best_asset(&assets_all).map(|a| a.name.as_str()),
+            Some("BiliPure-PC-v0.6.0-win64-portable.zip")
+        );
+
+        // 场景 2：仅存在安装器/安装包（及非 Win64 ZIP）-> 返回 None，避免误覆盖主程序
+        let assets_installers_only = vec![
+            make_asset("BiliPure-PC-v0.6.0-x64-setup.exe"),
+            make_asset("BiliPure-PC-v0.6.0_setup.exe"),
+            make_asset("BiliPure-PC-v0.6.0-x64.msi"),
+            make_asset("BiliPure-PC-installer.exe"),
+            make_asset("BiliPure-PC-bundle.exe"),
+            make_asset("bilipure-pc-macos.zip"),
+            make_asset("bilipure-pc-arm64.zip"),
+            make_asset("bilipure-pc-linux.zip"),
+        ];
+        assert_eq!(pick_best_asset(&assets_installers_only).map(|a| a.name.as_str()), None);
+
+        // 场景 3：同时存在 setup.exe 与普通 bilipure-pc.exe，或仅存在普通 bilipure-pc.exe -> 命中 bilipure-pc.exe
+        let assets_mixed_exe = vec![
+            make_asset("BiliPure-PC-v0.6.0-x64-setup.exe"),
+            make_asset("bilipure-pc.exe"),
+        ];
+        assert_eq!(
+            pick_best_asset(&assets_mixed_exe).map(|a| a.name.as_str()),
+            Some("bilipure-pc.exe")
+        );
+
+        let assets_plain_exe = vec![make_asset("bilipure-pc.exe")];
+        assert_eq!(
+            pick_best_asset(&assets_plain_exe).map(|a| a.name.as_str()),
+            Some("bilipure-pc.exe")
+        );
     }
 }
