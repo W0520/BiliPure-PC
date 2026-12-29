@@ -31,8 +31,15 @@ $env:CARGO_TARGET_DIR = "$GnuBase\target"
 $UserCargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 $env:PATH = "$UserCargoBin;$env:CARGO_HOME\bin;$GnuBase\w64\bin;$env:PATH"
 
-npx tauri build --target x86_64-pc-windows-gnu --no-bundle --config '{\"build\":{\"beforeBuildCommand\":null}}'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+New-Item -ItemType Directory -Force -Path "$GnuBase\tmp" | Out-Null
+$NoBuildCfg = Join-Path "$GnuBase\tmp" "tauri-nobuild.json"
+Set-Content -LiteralPath $NoBuildCfg -Value '{"build":{"beforeBuildCommand":null}}' -Encoding UTF8
+try {
+    npx tauri build --target x86_64-pc-windows-gnu --no-bundle --config $NoBuildCfg
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Remove-Item -LiteralPath $NoBuildCfg -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "[3/3] 同步输出至标准权限运行目录 $DistDir ..." -ForegroundColor Cyan
 $runningProc = Get-Process -Name "bilipure-pc" -ErrorAction SilentlyContinue

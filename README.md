@@ -204,8 +204,9 @@ cargo test
 
 ---
 
-## 已知限制与第三方组件
+## 已知限制、版本说明与第三方组件
 
-1. **高画质与版权限制**：`1080P60`、`4K` 等画质及区域版权/付费/DRM 内容受平台接口与账号真实权限约束，本软件不提供任何破解或绕过能力。
-2. **第三方开源组件**：详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
-3. **参与贡献**：欢迎在遵守本项目边界前提下提交 Issue 或 PR，详情见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+1. **版本说明**：当前已发布的最新二进制 Release 为 **`v0.5.0`**（[Releases](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0)）；`main` 分支源码在此基础上已合入 **Whisper 404 接口提示人性化与音频直连回退优化**（将于下个版本一并打包发布）。
+2. **高画质与版权限制**：`1080P60`、`4K` 等画质及区域版权/付费/DRM 内容受平台接口与账号真实权限约束，本软件不提供任何破解或绕过能力。
+3. **第三方开源组件**：详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+4. **参与贡献**：欢迎在遵守本项目边界前提下提交 Issue 或 PR，详情见 [CONTRIBUTING.md](./CONTRIBUTING.md)。

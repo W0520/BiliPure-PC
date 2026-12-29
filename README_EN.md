@@ -53,6 +53,6 @@ powershell -ExecutionPolicy Bypass -File .\build-gnu.ps1
 
 ## Documentation & Notices
 
-- Version: `0.5.0`
+- Version: `0.5.0` — the latest published binary release is [`v0.5.0`](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0). The `main` branch additionally includes Whisper 404 friendly error messaging and direct audio fallback improvements, which will be bundled in the next release.
 - Contributing: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - Third-Party Notices: [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)
