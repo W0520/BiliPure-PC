@@ -8,6 +8,8 @@ import {
   type FrontendPlaybackSnapshot,
 } from "../../utils/diagnostics";
 import { useAppStore } from "../../store/appStore";
+import { IMAGE_PROXY_LOAD_TIMEOUT_MS, isProxyImageCandidate } from "../../components/BiliImage";
+import { DEFAULT_LOCAL_DATA } from "../../services/api";
 
 function makeSnapshot(overrides: Partial<FrontendPlaybackSnapshot> = {}): FrontendPlaybackSnapshot {
   return {
@@ -38,6 +40,7 @@ describe("v0.5.1 frontend diagnostics snapshot, errors, and redaction", () => {
       lastPlaybackSnapshot: null,
       frontendPlaybackErrors: [],
       imageFallbackExhaustedCount: 0,
+      imageProxyTimeoutCount: 0,
     });
   });
 
@@ -206,5 +209,30 @@ describe("v0.5.1 frontend diagnostics snapshot, errors, and redaction", () => {
 
     useAppStore.getState().setLastPlaybackSnapshot(null);
     expect(useAppStore.getState().lastPlaybackSnapshot).toBeNull();
+  });
+
+  it("tracks image proxy timeout fallback counter, detects proxy image URLs, and defaults GPU compat mode to false", () => {
+    expect(IMAGE_PROXY_LOAD_TIMEOUT_MS).toBe(6000);
+    expect(isProxyImageCandidate("http://127.0.0.1:45678/image?token=abc&url=https%3A%2F%2Fi0.hdslb.com%2Fa.jpg")).toBe(true);
+    expect(isProxyImageCandidate("https://i0.hdslb.com/a.jpg")).toBe(false);
+    expect(isProxyImageCandidate("http://127.0.0.1:45678/stream?token=abc")).toBe(false);
+
+    useAppStore.getState().incrementImageProxyTimeout();
+    useAppStore.getState().incrementImageProxyTimeout();
+    expect(useAppStore.getState().imageProxyTimeoutCount).toBe(2);
+
+    const text = buildVersionEnvText({
+      appVersion: "0.5.0",
+      imageProxyTimeoutCount: useAppStore.getState().imageProxyTimeoutCount,
+    });
+    expect(text).toContain("封面代理超时切直连计数: 2");
+
+    const textZero = buildVersionEnvText({
+      appVersion: "0.5.0",
+      imageProxyTimeoutCount: 0,
+    });
+    expect(textZero).not.toContain("封面代理超时切直连计数");
+
+    expect(DEFAULT_LOCAL_DATA.settings.disableHardwareAcceleration).toBe(false);
   });
 });

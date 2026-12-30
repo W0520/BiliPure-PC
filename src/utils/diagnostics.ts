@@ -127,6 +127,9 @@ function buildCompactFrontendDiagLines(
   if ((ctx.imageFallbackExhaustedCount ?? 0) > 0) {
     lines.push(`封面回退耗尽计数: ${ctx.imageFallbackExhaustedCount}`);
   }
+  if ((ctx.imageProxyTimeoutCount ?? 0) > 0) {
+    lines.push(`封面代理超时切直连计数: ${ctx.imageProxyTimeoutCount}`);
+  }
   if (ctx.frontendPlaybackErrors && ctx.frontendPlaybackErrors.length > 0) {
     const recent = ctx.frontendPlaybackErrors.slice(-maxErrors);
     lines.push(`前端播放错误 (最近 ${recent.length} 条):`);
@@ -149,6 +152,7 @@ export interface DiagnosticEnvContext {
   lastPlaybackSnapshot?: FrontendPlaybackSnapshot | null;
   frontendPlaybackErrors?: FrontendDiagnosticEvent[];
   imageFallbackExhaustedCount?: number;
+  imageProxyTimeoutCount?: number;
   extraSecrets?: string[];
 }
 

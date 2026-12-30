@@ -2556,6 +2556,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
             </div>
           </div>
 
+          <div className="p-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-window)] flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-[var(--text-primary)]">
+                兼容渲染模式（关闭 GPU 硬件加速）
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-relaxed">
+                若遇首页封面发灰、只显示顶部几像素或视频黑屏/花屏（常见于新版 WebView2 与显卡驱动或悬浮工具冲突），请开启后重启应用。
+              </div>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                data-testid="toggle-disable-hardware-accel"
+                checked={Boolean(settings.disableHardwareAcceleration)}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  updateSettings({ disableHardwareAcceleration: next });
+                  showToast(
+                    next
+                      ? "已开启兼容渲染模式，请完全退出并重新打开 BiliPure 生效"
+                      : "已关闭兼容渲染模式，重启应用后恢复 GPU 硬件加速",
+                    "info"
+                  );
+                }}
+                className="sr-only peer"
+              />
+              <div className="w-9 h-5 bg-[var(--border-color)] peer-focus:outline-none rounded-full peer peer-checked:bg-[var(--accent)] transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:translate-x-4" />
+            </label>
+          </div>
+
           <div className="flex items-center flex-wrap gap-2.5 pt-1">
             <button
               type="button"
@@ -2577,6 +2607,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
                     frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
                     imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
+                    imageProxyTimeoutCount: appSnap.imageProxyTimeoutCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   await apiOpenFeedbackUrl(url);
@@ -2627,6 +2658,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
                     frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
                     imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
+                    imageProxyTimeoutCount: appSnap.imageProxyTimeoutCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
@@ -2670,6 +2702,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
                     frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
                     imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
+                    imageProxyTimeoutCount: appSnap.imageProxyTimeoutCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   await navigator.clipboard.writeText(text);
@@ -2702,6 +2735,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
                     frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
                     imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
+                    imageProxyTimeoutCount: appSnap.imageProxyTimeoutCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   await navigator.clipboard.writeText(summary);

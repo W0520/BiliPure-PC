@@ -9,6 +9,13 @@ import {
 
 export type BiliImageFallbackType = "cover" | "avatar" | "emote" | "banner";
 
+export const IMAGE_PROXY_LOAD_TIMEOUT_MS = 6000;
+
+/** 判断候选图片地址是否为本地代理 /image URL（仅代理候选启用挂起超时兜底） */
+export function isProxyImageCandidate(url: string): boolean {
+  return /^http:\/\/127\.0\.0\.1:\d+\/image\?/i.test(url.trim());
+}
+
 const FALLBACK_SVGS: Record<BiliImageFallbackType, string> = {
   cover:
     "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 160 100'%3E%3Crect width='160' height='100' fill='%2327272a'/%3E%3Cg fill='none' stroke='%2371717a' stroke-width='3' stroke-linecap='round' stroke-linejoin='round' opacity='0.7'%3E%3Crect x='54' y='30' width='52' height='40' rx='6'/%3E%3Cpath d='M74 42l14 8-14 8z' fill='%2371717a' stroke='none'/%3E%3C/g%3E%3C/svg%3E",
@@ -121,15 +128,18 @@ export const BiliImage: React.FC<BiliImageProps> = ({
   );
 
   const [attemptIdx, setAttemptIdx] = useState(0);
+  const settledRef = useRef(false);
 
   useEffect(() => {
     setAttemptIdx(0);
+    settledRef.current = false;
     if (candidates.length === 0) {
       onFinalError?.();
       return;
     }
     const img = imgRef.current;
     if (img && img.complete && img.naturalWidth > 0 && img.currentSrc === candidates[0]) {
+      settledRef.current = true;
       onFinalLoad?.();
     }
   }, [src, effectiveProxy?.baseUrl, candidates.length]);
@@ -137,6 +147,27 @@ export const BiliImage: React.FC<BiliImageProps> = ({
   const placeholder = FALLBACK_SVGS[fallbackType] || FALLBACK_SVGS.cover;
   const currentSrc = attemptIdx < candidates.length ? candidates[attemptIdx] : placeholder;
   const isShowingPlaceholder = attemptIdx >= candidates.length;
+
+  useEffect(() => {
+    settledRef.current = false;
+    if (isShowingPlaceholder || attemptIdx + 1 >= candidates.length) return;
+    if (!isProxyImageCandidate(currentSrc)) return;
+
+    const timer = window.setTimeout(() => {
+      if (settledRef.current) return;
+      const img = imgRef.current;
+      if (img && img.complete && img.naturalWidth > 0) {
+        settledRef.current = true;
+        return;
+      }
+      useAppStore.getState().incrementImageProxyTimeout();
+      setAttemptIdx((prev) => (prev === attemptIdx ? prev + 1 : prev));
+    }, IMAGE_PROXY_LOAD_TIMEOUT_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [src, currentSrc, attemptIdx, candidates.length, isShowingPlaceholder]);
 
   return (
     <img
@@ -146,12 +177,14 @@ export const BiliImage: React.FC<BiliImageProps> = ({
       alt={alt}
       referrerPolicy="no-referrer"
       onLoad={(e) => {
+        settledRef.current = true;
         if (!isShowingPlaceholder) {
           onFinalLoad?.();
         }
         onLoad?.(e);
       }}
       onError={(e) => {
+        settledRef.current = true;
         if (!isShowingPlaceholder) {
           const { nextIdx, exhausted } = advanceImageFallbackState(
             attemptIdx,

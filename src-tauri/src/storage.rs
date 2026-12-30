@@ -91,6 +91,8 @@ pub struct AppSettings {
     pub whisper_model: String,
     #[serde(default = "default_whisper_language")]
     pub whisper_language: String,
+    #[serde(default)]
+    pub disable_hardware_acceleration: bool, // 兼容渲染模式：禁用 WebView2 GPU 硬件加速（重启生效）
 }
 
 fn default_whisper_model() -> String {
@@ -234,6 +236,7 @@ impl Default for AppSettings {
             whisper_api_key: String::new(),
             whisper_model: default_whisper_model(),
             whisper_language: default_whisper_language(),
+            disable_hardware_acceleration: false,
         }
     }
 }
@@ -1125,7 +1128,7 @@ mod tests {
             "bvid": "BV1Q5411W7Zk",
             "title": "旧版历史记录",
             "pic": "https://i0.hdslb.com/a.jpg",
-            "ownerName": "示例UP主",
+            "ownerName": "阿森",
             "addedAt": 1700000000
         }"#;
         let item: LocalVideoItem = serde_json::from_str(legacy_json).expect("legacy item compat");
@@ -1782,5 +1785,15 @@ mod tests {
             assert_eq!(imported.favorite_live_rooms.len(), MAX_FAVORITE_LIVE_ROOMS);
         });
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_disable_hardware_acceleration_default_and_compat() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(!legacy.disable_hardware_acceleration);
+
+        let enabled: AppSettings =
+            serde_json::from_str(r#"{"disableHardwareAcceleration":true}"#).unwrap();
+        assert!(enabled.disable_hardware_acceleration);
     }
 }

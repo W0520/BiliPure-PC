@@ -153,6 +153,7 @@ export const DEFAULT_LOCAL_DATA: LocalUserData = {
     whisperApiKey: "",
     whisperModel: "whisper-1",
     whisperLanguage: "auto",
+    disableHardwareAcceleration: false,
   },
   danmakuConfig: {
     enabled: true,
@@ -296,6 +297,7 @@ export async function apiLoadLocalData(): Promise<LocalUserData> {
           whisperApiKey: typeof loaded.settings?.whisperApiKey === "string" ? loaded.settings.whisperApiKey : "",
           whisperModel: normalizeWhisperModel(loaded.settings?.whisperModel),
           whisperLanguage: normalizeWhisperLanguage(loaded.settings?.whisperLanguage),
+          disableHardwareAcceleration: Boolean(loaded.settings?.disableHardwareAcceleration),
         },
         danmakuConfig: { ...DEFAULT_LOCAL_DATA.danmakuConfig, ...loaded.danmakuConfig },
         subtitleConfig: { ...DEFAULT_LOCAL_DATA.subtitleConfig, ...(loaded.subtitleConfig || {}) },
@@ -334,6 +336,7 @@ export async function apiLoadLocalData(): Promise<LocalUserData> {
           whisperApiKey: typeof parsed.settings?.whisperApiKey === "string" ? parsed.settings.whisperApiKey : "",
           whisperModel: normalizeWhisperModel(parsed.settings?.whisperModel),
           whisperLanguage: normalizeWhisperLanguage(parsed.settings?.whisperLanguage),
+          disableHardwareAcceleration: Boolean(parsed.settings?.disableHardwareAcceleration),
         },
         danmakuConfig: { ...DEFAULT_LOCAL_DATA.danmakuConfig, ...parsed.danmakuConfig },
         subtitleConfig: { ...DEFAULT_LOCAL_DATA.subtitleConfig, ...(parsed.subtitleConfig || {}) },

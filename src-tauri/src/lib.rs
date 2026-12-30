@@ -474,12 +474,78 @@ fn ensure_loopback_no_proxy_env() {
     std::env::set_var("no_proxy", &merged);
 }
 
+const BASE_WEBVIEW2_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests --no-proxy-server";
+
+fn read_disable_gpu_flag_from_local_data(path: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.pointer("/settings/disableHardwareAcceleration")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn merge_webview2_browser_args(
+    existing: Option<&str>,
+    base: &str,
+    disable_gpu: bool,
+) -> Option<String> {
+    if !disable_gpu {
+        return None;
+    }
+    let mut args: Vec<String> = Vec::new();
+    let mut push_unique = |tok: &str| {
+        let t = tok.trim();
+        if t.is_empty() {
+            return;
+        }
+        if !args.iter().any(|a| a == t) {
+            args.push(t.to_string());
+        }
+    };
+    for tok in base.split_whitespace() {
+        push_unique(tok);
+    }
+    if let Some(ext) = existing {
+        for tok in ext.split_whitespace() {
+            push_unique(tok);
+        }
+    }
+    push_unique("--disable-gpu");
+    Some(args.join(" "))
+}
+
+/// 若用户开启了兼容渲染模式，在 WebView2 创建前合并追加 --disable-gpu（保留 PNA/no-proxy 基线参数）
+fn ensure_webview2_compat_env() {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(appdata)
+            .join("com.bilipure.pc")
+            .join("local_data.json");
+        let disable_gpu = read_disable_gpu_flag_from_local_data(&path);
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+        if let Some(merged) =
+            merge_webview2_browser_args(existing.as_deref(), BASE_WEBVIEW2_BROWSER_ARGS, disable_gpu)
+        {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let Some(instance_guard) = single_instance::try_acquire_or_wake_existing() else {
         return;
     };
     ensure_loopback_no_proxy_env();
+    ensure_webview2_compat_env();
 
     tauri::Builder::default()
         .plugin(
@@ -885,5 +951,38 @@ mod tests {
             merge_loopback_no_proxy(Some("internal.corp, LOCALHOST; *.local, 127.0.0.1")),
             "internal.corp,LOCALHOST,*.local,127.0.0.1,::1,tauri.localhost,ipc.localhost"
         );
+    }
+
+    #[test]
+    fn test_webview2_compat_args_and_flag_reader() {
+        assert_eq!(
+            merge_webview2_browser_args(None, BASE_WEBVIEW2_BROWSER_ARGS, false),
+            None
+        );
+        let merged = merge_webview2_browser_args(
+            Some("--no-proxy-server --disable-gpu --lang=zh-CN"),
+            BASE_WEBVIEW2_BROWSER_ARGS,
+            true,
+        )
+        .unwrap();
+        assert!(merged.contains("LocalNetworkAccessChecks"));
+        assert!(merged.contains("--no-proxy-server"));
+        assert!(merged.contains("--lang=zh-CN"));
+        assert_eq!(merged.matches("--disable-gpu").count(), 1);
+        assert_eq!(merged.matches("--no-proxy-server").count(), 1);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bilipure-gpu-flag-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!read_disable_gpu_flag_from_local_data(&tmp));
+        std::fs::write(&tmp, r#"{"settings":{"disableHardwareAcceleration":true}}"#).unwrap();
+        assert!(read_disable_gpu_flag_from_local_data(&tmp));
+        std::fs::write(&tmp, r#"{"settings":{"disableHardwareAcceleration":false}}"#).unwrap();
+        assert!(!read_disable_gpu_flag_from_local_data(&tmp));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

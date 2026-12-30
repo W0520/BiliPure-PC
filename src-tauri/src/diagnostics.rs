@@ -427,7 +427,7 @@ pub fn build_diagnostic_report(
     let settings_summary = format!(
         "theme={} accent={} quality={} codec={} audio={} autoMini={} syncCloudHistory={} \
 sponsorEnabled={} customSponsorServer={} danmakuAirdrop={} atmosphereMode={} \
-aiSponsorEnabled={} aiKeyConfigured={} whisperConfigured={} aiInboxConfigured={} dpapiProtected={}",
+aiSponsorEnabled={} aiKeyConfigured={} whisperConfigured={} aiInboxConfigured={} dpapiProtected={} gpuCompat={}",
         settings.theme,
         settings.accent_theme,
         settings.default_quality,
@@ -444,6 +444,7 @@ aiSponsorEnabled={} aiKeyConfigured={} whisperConfigured={} aiInboxConfigured={}
         whisper_configured,
         !settings.ai_inbox_dir.trim().is_empty(),
         cfg!(target_os = "windows"),
+        settings.disable_hardware_acceleration,
     );
 
     let recent_errors = buffer.snapshot(&secret_refs);
@@ -689,7 +690,7 @@ mod tests {
             "Cookie: SESSDATA=abc123_secret; bili_jct=xyz987_csrf\n",
             "Authorization: Bearer sk-1234567890abcdef\n",
             "proxy=http://127.0.0.1:43210/stream?token=secret_tok_999&url=x\n",
-            "path=C:\\Users\\测试用户\\AppData\\Roaming\\bilipure\\cookies.json\n",
+            "path=C:\\Users\\森\\AppData\\Roaming\\bilipure\\cookies.json\n",
             "pub=C:\\Users\\Public\\BiliPure-PC\\bilipure-pc.exe\n",
             "api=https://my-private-llm.internal/v1\n",
             "DedeUserID=987654321 mid=555666777\n",
@@ -706,7 +707,7 @@ mod tests {
             "xyz987_csrf",
             "sk-1234567890abcdef",
             "secret_tok_999",
-            "C:\\Users\\测试用户\\",
+            "C:\\Users\\森\\",
             "my-private-llm.internal",
             "987654321",
             "555666777",

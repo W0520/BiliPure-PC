@@ -50,9 +50,11 @@ interface AppState {
   lastPlaybackSnapshot: FrontendPlaybackSnapshot | null;
   frontendPlaybackErrors: FrontendDiagnosticEvent[];
   imageFallbackExhaustedCount: number;
+  imageProxyTimeoutCount: number;
   setLastPlaybackSnapshot: (snap: FrontendPlaybackSnapshot | null) => void;
   recordFrontendPlaybackError: (scope: string, message: string) => void;
   incrementImageFallbackExhausted: () => void;
+  incrementImageProxyTimeout: () => void;
   loginModalOpen: boolean;
   adBlockedTotal: number;
   immersiveMode: ImmersiveMode;
@@ -173,6 +175,7 @@ export const useAppStore = create<AppState>((set, get) => {
     lastPlaybackSnapshot: null,
     frontendPlaybackErrors: [],
     imageFallbackExhaustedCount: 0,
+    imageProxyTimeoutCount: 0,
     setLastPlaybackSnapshot: (snap) => set({ lastPlaybackSnapshot: snap }),
     recordFrontendPlaybackError: (scope, message) =>
       set((state) => {
@@ -189,6 +192,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }),
     incrementImageFallbackExhausted: () =>
       set((state) => ({ imageFallbackExhaustedCount: state.imageFallbackExhaustedCount + 1 })),
+    incrementImageProxyTimeout: () =>
+      set((state) => ({ imageProxyTimeoutCount: state.imageProxyTimeoutCount + 1 })),
     loginModalOpen: false,
     adBlockedTotal: 0,
     immersiveMode: "none",

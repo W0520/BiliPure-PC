@@ -541,7 +541,8 @@ async fn fetch_upstream_media(
         let mut upstream_req = active_client
             .request(req_method.clone(), current_url.as_str())
             .header(reqwest::header::REFERER, default_referer)
-            .header(reqwest::header::USER_AGENT, DEFAULT_USER_AGENT);
+            .header(reqwest::header::USER_AGENT, DEFAULT_USER_AGENT)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
 
         // 仅对音视频流、直播清单与字幕请求补充 Origin；若遭遇 403 会自动去掉重试一次
         if include_origin {
@@ -829,6 +830,7 @@ async fn forward_media_request(
 
     for name in [
         header::CONTENT_TYPE,
+        header::CONTENT_ENCODING,
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
@@ -1474,6 +1476,9 @@ async fn start_proxy_internal(
     allow_localhost_upstream: bool,
 ) -> Result<ProxyServerInfo, String> {
     let client = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::none())
@@ -1483,6 +1488,9 @@ async fn start_proxy_internal(
 
     let direct_client = reqwest::Client::builder()
         .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::none())
@@ -2493,5 +2501,96 @@ sub/playlist_720.m3u8?token=xyz
         assert!(!msg.contains("secret123"), "query leaked in msg: {msg}");
         assert!(!msg.contains("deadbeef"), "query leaked in msg: {msg}");
         assert!(!msg.contains("auth_key"), "query key leaked in msg: {msg}");
+    }
+
+    #[tokio::test]
+    async fn test_proxy_requests_identity_and_preserves_encoded_body_without_truncation() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let raw_payload = b"BiliPureImagePayload-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(24);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_payload).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+        let gz_len = gz_bytes.len();
+        let gz_for_srv = gz_bytes.clone();
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let saw_identity = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_identity_srv = Arc::clone(&saw_identity);
+
+        let app = Router::new().route(
+            "/cover.jpg",
+            get(move |headers: HeaderMap| {
+                let is_id = headers
+                    .get(header::ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("identity"))
+                    .unwrap_or(false);
+                saw_identity_srv.store(is_id, std::sync::atomic::Ordering::SeqCst);
+                let body = gz_for_srv.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+                            (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                            (
+                                header::CONTENT_LENGTH,
+                                HeaderValue::from_str(&body.len().to_string()).unwrap(),
+                            ),
+                        ],
+                        body,
+                    )
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, app).await.unwrap();
+        });
+
+        let proxy = start_proxy_internal(None, None, true).await.unwrap();
+        let target = format!("http://127.0.0.1:{upstream_port}/cover.jpg");
+        let enc_url = percent_encoding::utf8_percent_encode(
+            &target,
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{}/image?token={}&url={enc_url}",
+                proxy.port, proxy.token
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(
+            saw_identity.load(std::sync::atomic::Ordering::SeqCst),
+            "upstream should receive Accept-Encoding: identity"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(gz_len.to_string().as_str())
+        );
+        let received = resp.bytes().await.unwrap();
+        assert_eq!(received.as_ref(), gz_bytes.as_slice());
     }
 }

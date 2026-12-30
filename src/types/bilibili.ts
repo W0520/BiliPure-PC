@@ -794,6 +794,7 @@ export interface AppSettings {
   whisperApiKey?: string;
   whisperModel?: string;
   whisperLanguage?: WhisperLanguage;
+  disableHardwareAcceleration?: boolean;
 }
 
 export interface DanmakuConfig {

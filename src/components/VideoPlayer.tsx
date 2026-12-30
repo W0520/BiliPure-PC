@@ -392,6 +392,7 @@ export const VideoPlayer: React.FC<Props> = ({
   const [retryNonce, setRetryNonce] = useState(0);
   const [playbackError, setPlaybackError] = useState<PlaybackErrorInfo | null>(null);
   const [bufferingDetail, setBufferingDetail] = useState<BufferingNodeProgress | null>(null);
+  const [bufferingStalled, setBufferingStalled] = useState(false);
   const [retryingProxy, setRetryingProxy] = useState(false);
   const sessionSeqRef = useRef(0);
   const playUrlRefreshCountRef = useRef(0);
@@ -1101,6 +1102,67 @@ export const VideoPlayer: React.FC<Props> = ({
     }
   };
 
+  // 缓冲停滞二次看门狗（8 秒）：解决假首帧/onWaiting 死锁，防止卡在 00:00 无限转圈
+  useEffect(() => {
+    if (!isBuffering) {
+      setBufferingStalled(false);
+      return;
+    }
+    if (playMode === "mock" || playMode === "local" || playbackError || !proxyInfo) {
+      return;
+    }
+    const videoEl = videoRef.current;
+    const startTime = videoEl?.currentTime ?? 0;
+    const timer = window.setTimeout(() => {
+      const v = videoRef.current;
+      if (!v) return;
+      if (v.paused && v.readyState >= 2) return;
+      const progressed = Math.abs((v.currentTime || 0) - startTime) >= 0.05;
+      if (progressed) return;
+
+      const safeHost = extractSafeHost(activeTrackMetaRef.current.videoHost) || activeTrackMetaRef.current.videoHost || "";
+      setBufferingStalled(true);
+      useAppStore.getState().setLastPlaybackSnapshot({
+        source: "video",
+        playMode,
+        codec: activeCodecKindRef.current,
+        quality: activeQuality,
+        host: safeHost,
+        hasFrame: v.videoWidth > 0,
+        isBuffering: true,
+        readyState: v.readyState,
+        networkState: v.networkState,
+        videoWidth: v.videoWidth,
+        videoHeight: v.videoHeight,
+        bufferedSec: 0,
+        videoChunks: videoChunksLoadedRef.current,
+        audioChunks: audioChunksLoadedRef.current,
+        mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
+        updatedAtSecs: Math.floor(Date.now() / 1000),
+      });
+      useAppStore
+        .getState()
+        .recordFrontendPlaybackError(
+          "player_stall",
+          `mode=${playMode} codec=${activeCodecKindRef.current} host=${safeHost || "-"} ready=${v.readyState} net=${v.networkState} ct=${(v.currentTime || 0).toFixed(1)} size=${v.videoWidth}x${v.videoHeight}`
+        );
+
+      const hasMp4 = Boolean(playUrlData?.fallback_durl?.length || playUrlData?.durl?.length);
+      if (
+        playMode === "dash" &&
+        hasMp4 &&
+        (v.currentTime || 0) < 1 &&
+        totalFailoverAttemptsRef.current < 12
+      ) {
+        totalFailoverAttemptsRef.current += 1;
+        setMp4CandidateIdx(0);
+        setPlayMode("mp4");
+        showToast("视频流缓冲停滞，已自动切换 MP4 兜底播放", "info");
+      }
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [isBuffering, playMode, playbackError, proxyInfo, retryNonce, activeQuality, playUrlData]);
+
   // 播放接口本身报错时立即结束无限缓冲并展示可视化诊断（含刷新 playurl 失败场景）
   useEffect(() => {
     if (localTaskId || isMock || playMode === "mock" || playMode === "local") return;
@@ -1296,6 +1358,7 @@ export const VideoPlayer: React.FC<Props> = ({
 
     setHasFrame(false);
     setIsBuffering(true);
+    setBufferingStalled(false);
     setPlaybackError(null);
 
     if (dashPlayerRef.current) {
@@ -4581,8 +4644,16 @@ export const VideoPlayer: React.FC<Props> = ({
                     {progressText}
                   </div>
                 )}
-                {(canSwitchH264 || hasMp4Fallback) && (
-                  <div className="flex items-center justify-center gap-2 pt-0.5">
+                {bufferingStalled && (
+                  <div
+                    data-testid="player-buffering-stalled-tip"
+                    className="text-[11px] text-amber-300/90 text-center"
+                  >
+                    缓冲停滞，可尝试切换编码、MP4 兜底或重新加载流
+                  </div>
+                )}
+                {(canSwitchH264 || hasMp4Fallback || bufferingStalled) && (
+                  <div className="flex items-center justify-center flex-wrap gap-2 pt-0.5">
                     {canSwitchH264 && (
                       <button
                         type="button"
@@ -4594,6 +4665,7 @@ export const VideoPlayer: React.FC<Props> = ({
                           setAudioCandidateIdx(0);
                           setMp4CandidateIdx(0);
                           setPlayMode("dash");
+                          setBufferingStalled(false);
                           setRetryNonce((n) => n + 1);
                         }}
                         className="bp-btn-press px-2.5 py-1 rounded-md border border-white/25 hover:bg-white/15 text-[11px] text-white/90 transition-colors"
@@ -4609,11 +4681,26 @@ export const VideoPlayer: React.FC<Props> = ({
                           resetFailoverBudget();
                           setMp4CandidateIdx(0);
                           setPlayMode("mp4");
+                          setBufferingStalled(false);
                           setRetryNonce((n) => n + 1);
                         }}
                         className="bp-btn-press px-2.5 py-1 rounded-md border border-white/25 hover:bg-white/15 text-[11px] text-white/90 transition-colors"
                       >
                         切换 MP4 兜底
+                      </button>
+                    )}
+                    {bufferingStalled && (
+                      <button
+                        type="button"
+                        data-testid="btn-loading-retry-stream"
+                        onClick={() => {
+                          resetFailoverBudget();
+                          setBufferingStalled(false);
+                          setRetryNonce((n) => n + 1);
+                        }}
+                        className="bp-btn-press px-2.5 py-1 rounded-md border border-white/25 hover:bg-white/15 text-[11px] text-white/90 transition-colors"
+                      >
+                        重新加载流
                       </button>
                     )}
                   </div>

@@ -145,6 +145,7 @@ export const LeftRail: React.FC = () => {
         lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
         frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
         imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
+        imageProxyTimeoutCount: appSnap.imageProxyTimeoutCount,
         extraSecrets: buildDiagnosticExtraSecrets(s),
       },
     };
