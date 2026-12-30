@@ -8,6 +8,7 @@ use axum::{
     routing::get,
     Router,
 };
+use futures_util::StreamExt;
 use rand::Rng;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -854,7 +855,41 @@ async fn forward_media_request(
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from_stream(upstream_resp.bytes_stream())
+        let diag_state = Arc::clone(&state);
+        let diag_host = current_url.host_str().unwrap_or("").to_string();
+        let status_code = status.as_u16();
+        let mut logged = false;
+        let mut bytes_sent: u64 = 0;
+        let monitored = upstream_resp.bytes_stream().map(move |chunk_res| {
+            match chunk_res {
+                Ok(ref bytes) => {
+                    bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                }
+                Err(ref err) => {
+                    if !logged {
+                        logged = true;
+                        let (_, raw_kind, _) = classify_reqwest_error(err);
+                        let stream_kind = match raw_kind {
+                            "timeout" => "stream_timeout",
+                            "tls" => "stream_tls",
+                            "connect" => "stream_connect",
+                            _ => "stream_read",
+                        };
+                        let err_kind = format!("{stream_kind}_bytes={bytes_sent}");
+                        record_proxy_diag(
+                            &diag_state,
+                            kind,
+                            &diag_host,
+                            Some(status_code),
+                            &err_kind,
+                            active_mode,
+                        );
+                    }
+                }
+            }
+            chunk_res
+        });
+        Body::from_stream(monitored)
     };
 
     let mut response = Response::new(body);
@@ -2397,5 +2432,66 @@ sub/playlist_720.m3u8?token=xyz
         let chunk_resp = client.get(chunk_line).send().await.unwrap();
         assert_eq!(chunk_resp.status(), reqwest::StatusCode::OK);
         assert_eq!(chunk_resp.text().await.unwrap(), "CHUNK_BYTES");
+    }
+
+    #[tokio::test]
+    async fn test_proxy_records_mid_stream_body_error_to_diagnostics() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 65536\r\n\r\nhello",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                drop(socket);
+            }
+        });
+
+        let diag = Arc::new(DiagnosticLogBuffer::new());
+        let proxy = start_proxy_internal(None, Some(Arc::clone(&diag)), true)
+            .await
+            .unwrap();
+
+        let target = format!(
+            "http://127.0.0.1:{upstream_port}/seg.m4s?auth_key=secret123&sign=deadbeef"
+        );
+        let enc = percent_encoding::utf8_percent_encode(
+            &target,
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let resp = reqwest::Client::new()
+            .get(format!(
+                "http://127.0.0.1:{}/stream?token={}&url={enc}",
+                proxy.port, proxy.token
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.bytes().await.is_err(), "mid-stream error must not be swallowed");
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let entries = diag.snapshot(&[&proxy.token]);
+        let found = entries.iter().find(|e| e.scope == "proxy_stream");
+        assert!(
+            found.is_some(),
+            "expected proxy_stream diagnostic entry, got: {entries:?}"
+        );
+        let msg = &found.unwrap().message;
+        assert!(msg.contains("status=200"), "unexpected msg: {msg}");
+        assert!(msg.contains("err=stream_"), "unexpected msg: {msg}");
+        assert!(msg.contains("bytes=5"), "unexpected msg: {msg}");
+        assert!(!msg.contains(&proxy.token), "token leaked in msg: {msg}");
+        assert!(!msg.contains("secret123"), "query leaked in msg: {msg}");
+        assert!(!msg.contains("deadbeef"), "query leaked in msg: {msg}");
+        assert!(!msg.contains("auth_key"), "query key leaked in msg: {msg}");
     }
 }

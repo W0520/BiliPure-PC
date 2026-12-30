@@ -24,7 +24,11 @@ import type {
   PlaybackQueueMode,
   PlaybackQueueSource,
 } from "../utils/playbackQueue";
-import { redactDiagnosticText } from "../utils/diagnostics";
+import {
+  redactDiagnosticText,
+  type FrontendDiagnosticEvent,
+  type FrontendPlaybackSnapshot,
+} from "../utils/diagnostics";
 
 export interface ToastMessage {
   id: number;
@@ -43,6 +47,12 @@ interface AppState {
   proxyInitError: string | null;
   webviewProxyReachable: boolean | null;
   webviewProxyProbeError: string | null;
+  lastPlaybackSnapshot: FrontendPlaybackSnapshot | null;
+  frontendPlaybackErrors: FrontendDiagnosticEvent[];
+  imageFallbackExhaustedCount: number;
+  setLastPlaybackSnapshot: (snap: FrontendPlaybackSnapshot | null) => void;
+  recordFrontendPlaybackError: (scope: string, message: string) => void;
+  incrementImageFallbackExhausted: () => void;
   loginModalOpen: boolean;
   adBlockedTotal: number;
   immersiveMode: ImmersiveMode;
@@ -160,6 +170,25 @@ export const useAppStore = create<AppState>((set, get) => {
     proxyInitError: null,
     webviewProxyReachable: null,
     webviewProxyProbeError: null,
+    lastPlaybackSnapshot: null,
+    frontendPlaybackErrors: [],
+    imageFallbackExhaustedCount: 0,
+    setLastPlaybackSnapshot: (snap) => set({ lastPlaybackSnapshot: snap }),
+    recordFrontendPlaybackError: (scope, message) =>
+      set((state) => {
+        const extraSecrets = state.proxyInfo?.token ? [state.proxyInfo.token] : [];
+        const normalized = message.replace(/\r?\n/g, " ").trim();
+        const safeMsg = redactDiagnosticText(normalized, extraSecrets).slice(0, 220);
+        const entry: FrontendDiagnosticEvent = {
+          timestampSecs: Math.floor(Date.now() / 1000),
+          scope: scope.trim() || "player",
+          message: safeMsg,
+        };
+        const next = [...state.frontendPlaybackErrors, entry].slice(-15);
+        return { frontendPlaybackErrors: next };
+      }),
+    incrementImageFallbackExhausted: () =>
+      set((state) => ({ imageFallbackExhaustedCount: state.imageFallbackExhaustedCount + 1 })),
     loginModalOpen: false,
     adBlockedTotal: 0,
     immersiveMode: "none",

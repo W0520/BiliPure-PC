@@ -59,7 +59,9 @@ import {
   resumeAudioEnhancer,
   type AudioPresetId,
 } from "../utils/audioEnhancer";
-import { formatCount, getProxyLiveHlsUrl } from "../utils/format";
+import { formatCount, extractSafeHost, getProxyLiveHlsUrl } from "../utils/format";
+import { formatMseSupport } from "../utils/diagnostics";
+import { probeEnvironmentCodecSupport } from "../services/mpdBuilder";
 import {
   appendLiveChatMessage,
   filterLiveChatMessages,
@@ -186,6 +188,7 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
   const playerWrapRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const firstFrameReportedRef = useRef(false);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const miniDragRef = useRef<{
     pointerId: number;
@@ -429,10 +432,54 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
   const proxiedHlsUrl =
     activeCandidate && proxyInfo ? getProxyLiveHlsUrl(activeCandidate.url, proxyInfo) : "";
 
+  const reportLiveSnapshot = useCallback(
+    (videoEl: HTMLVideoElement | null, hasFrameFlag: boolean, isBufferingFlag: boolean) => {
+      let bufferedSec = 0;
+      if (videoEl) {
+        try {
+          const ranges = videoEl.buffered;
+          if (ranges && ranges.length > 0) {
+            const ct = videoEl.currentTime || 0;
+            for (let i = 0; i < ranges.length; i++) {
+              const s = ranges.start(i);
+              const e = ranges.end(i);
+              if (ct >= s && ct <= e) {
+                bufferedSec = Math.max(0, e - ct);
+                break;
+              }
+            }
+          }
+        } catch {
+          bufferedSec = 0;
+        }
+      }
+      useAppStore.getState().setLastPlaybackSnapshot({
+        source: "live",
+        playMode: "hls",
+        codec: "hls",
+        quality: selectedQn,
+        host: extractSafeHost(activeCandidate?.url),
+        hasFrame: hasFrameFlag,
+        isBuffering: isBufferingFlag,
+        readyState: videoEl?.readyState ?? 0,
+        networkState: videoEl?.networkState ?? 0,
+        videoWidth: videoEl?.videoWidth ?? 0,
+        videoHeight: videoEl?.videoHeight ?? 0,
+        bufferedSec,
+        videoChunks: 0,
+        audioChunks: 0,
+        mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
+        updatedAtSecs: Math.floor(Date.now() / 1000),
+      });
+    },
+    [selectedQn, activeCandidate?.url]
+  );
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !proxiedHlsUrl || liveStatus !== 1) return;
 
+    firstFrameReportedRef.current = false;
     setStreamError(null);
     setIsBuffering(true);
     setHasFrame(false);
@@ -453,6 +500,7 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
       hlsRef.current = hls;
       hls.loadSource(proxiedHlsUrl);
       hls.attachMedia(video);
+      reportLiveSnapshot(video, false, true);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         setIsBuffering(false);
         video.volume = volume;
@@ -461,6 +509,14 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
+        const safeHost = extractSafeHost(activeCandidate?.url) || "-";
+        reportLiveSnapshot(video, false, false);
+        useAppStore
+          .getState()
+          .recordFrontendPlaybackError(
+            "live_hls",
+            `type=${data.type} details=${data.details} host=${safeHost} cand=${candidateIdx + 1}/${candidates.length} ready=${video.readyState}`
+          );
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
           if (candidateIdx + 1 < candidates.length) {
             setCandidateIdx((i) => i + 1);
@@ -484,6 +540,7 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
 
     // 原生 HLS 兜底
     video.src = proxiedHlsUrl;
+    reportLiveSnapshot(video, false, true);
     void video.play().catch(() => {});
     return () => {
       video.pause();
@@ -866,9 +923,13 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
             }}
             onPause={() => setIsPlaying(false)}
             onWaiting={() => setIsBuffering(true)}
-            onPlaying={() => {
+            onPlaying={(e) => {
               setIsBuffering(false);
               setHasFrame(true);
+              if (!firstFrameReportedRef.current) {
+                firstFrameReportedRef.current = true;
+                reportLiveSnapshot(e.currentTarget, true, false);
+              }
             }}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;

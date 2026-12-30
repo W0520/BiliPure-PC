@@ -82,6 +82,61 @@ export function buildDiagnosticExtraSecrets(s: DiagnosticSecretsSource): string[
   ].filter(Boolean);
 }
 
+export interface FrontendPlaybackSnapshot {
+  source: "video" | "live";
+  playMode: "dash" | "mp4" | "local" | "hls" | "mock";
+  codec: string;
+  quality: number;
+  host: string;
+  hasFrame: boolean;
+  isBuffering: boolean;
+  readyState: number;
+  networkState: number;
+  videoWidth: number;
+  videoHeight: number;
+  bufferedSec: number;
+  videoChunks: number;
+  audioChunks: number;
+  mseSupport: string;
+  updatedAtSecs: number;
+}
+
+export interface FrontendDiagnosticEvent {
+  timestampSecs: number;
+  scope: string;
+  message: string;
+}
+
+export function formatMseSupport(support: { avc: boolean; hevc: boolean; av1: boolean }): string {
+  return `avc=${support.avc ? 1 : 0} hevc=${support.hevc ? 1 : 0} av1=${support.av1 ? 1 : 0}`;
+}
+
+function formatPlaybackSnapshotLine(s: FrontendPlaybackSnapshot): string {
+  const buf = Number.isFinite(s.bufferedSec) ? s.bufferedSec.toFixed(1) : "0.0";
+  return `播放器快照: src=${s.source} mode=${s.playMode} codec=${s.codec || "-"} qn=${s.quality} host=${s.host || "-"} frame=${s.hasFrame} buf=${s.isBuffering} ready=${s.readyState} net=${s.networkState} size=${s.videoWidth}x${s.videoHeight} buffered=${buf}s chunks=v${s.videoChunks}/a${s.audioChunks} mse=[${s.mseSupport || "-"}]`;
+}
+
+function buildCompactFrontendDiagLines(
+  ctx: DiagnosticEnvContext,
+  maxErrors: number
+): string[] {
+  const lines: string[] = [];
+  if (ctx.lastPlaybackSnapshot) {
+    lines.push(formatPlaybackSnapshotLine(ctx.lastPlaybackSnapshot));
+  }
+  if ((ctx.imageFallbackExhaustedCount ?? 0) > 0) {
+    lines.push(`封面回退耗尽计数: ${ctx.imageFallbackExhaustedCount}`);
+  }
+  if (ctx.frontendPlaybackErrors && ctx.frontendPlaybackErrors.length > 0) {
+    const recent = ctx.frontendPlaybackErrors.slice(-maxErrors);
+    lines.push(`前端播放错误 (最近 ${recent.length} 条):`);
+    for (const ev of recent) {
+      lines.push(`  [${ev.timestampSecs}] ${ev.scope}: ${ev.message}`);
+    }
+  }
+  return lines;
+}
+
 export interface DiagnosticEnvContext {
   appVersion: string;
   ffmpeg?: FfmpegStatus | null;
@@ -91,6 +146,9 @@ export interface DiagnosticEnvContext {
   accentTheme?: string;
   codecPreference?: string;
   autoMiniOnTabLeave?: string;
+  lastPlaybackSnapshot?: FrontendPlaybackSnapshot | null;
+  frontendPlaybackErrors?: FrontendDiagnosticEvent[];
+  imageFallbackExhaustedCount?: number;
   extraSecrets?: string[];
 }
 
@@ -110,16 +168,17 @@ export function buildVersionEnvText(ctx: DiagnosticEnvContext): string {
       ? `不可达 (${ctx.webviewProxyProbeError || "未知原因"})`
       : "未检测";
 
-  const raw = [
+  const lines = [
     `BiliPure PC v${ctx.appVersion}`,
     `窗口与缩放: ${winW}x${winH} @ ${dpr}x`,
     `FFmpeg: ${ffmpegLine}`,
     `WebView->本地代理: ${proxyProbeLine}`,
     `偏好: theme=${ctx.theme ?? "-"} accent=${ctx.accentTheme ?? "-"} codec=${ctx.codecPreference ?? "-"} autoMini=${ctx.autoMiniOnTabLeave ?? "-"}`,
+    ...buildCompactFrontendDiagLines(ctx, 8),
     `WebView/UA: ${ua}`,
-  ].join("\n");
+  ];
 
-  return redactDiagnosticText(raw, ctx.extraSecrets ?? []);
+  return redactDiagnosticText(lines.join("\n"), ctx.extraSecrets ?? []);
 }
 
 export function buildFullDiagnosticText(
@@ -148,8 +207,20 @@ export function buildGithubBugReportUrl(
   const full = buildFullDiagnosticText(backendReport, ctx);
   const maxDiagChars = 1600;
   const suffix = "\n...(已截断，完整报告可通过设置页导出)";
-  const trimmed =
-    full.length > maxDiagChars ? `${full.slice(0, maxDiagChars - suffix.length)}${suffix}` : full;
+  const compactFrontLines = buildCompactFrontendDiagLines(ctx, 3);
+  const compactFrontBlock = compactFrontLines.length
+    ? `\n--- 关键前端摘要 ---\n${compactFrontLines.join("\n")}`
+    : "";
+
+  const composeTruncated = (limitChars: number): string => {
+    if (compactFrontBlock && compactFrontBlock.length < limitChars - 120) {
+      const headBudget = Math.max(80, limitChars - suffix.length - compactFrontBlock.length);
+      return `${full.slice(0, headBudget)}${suffix}${compactFrontBlock}`;
+    }
+    return `${full.slice(0, Math.max(0, limitChars - suffix.length))}${suffix}`;
+  };
+
+  const trimmed = full.length > maxDiagChars ? composeTruncated(maxDiagChars) : full;
   const safeDiag = redactDiagnosticText(trimmed, ctx.extraSecrets ?? []);
 
   const params = new URLSearchParams();
@@ -161,8 +232,13 @@ export function buildGithubBugReportUrl(
   let url = `${GITHUB_ISSUES_URL}/new?${params.toString()}`;
   // 双保险限制 URL 长度 ≤ 3800 字节，避免 Windows ShellExecute / 浏览器截断
   if (url.length > 3800) {
-    const shorter = `${safeDiag.slice(0, 600)}${suffix}`;
+    const shorter = composeTruncated(600);
     params.set("diagnostics", redactDiagnosticText(shorter, ctx.extraSecrets ?? []));
+    url = `${GITHUB_ISSUES_URL}/new?${params.toString()}`;
+  }
+  if (url.length > 3800) {
+    const tiny = `${safeDiag.slice(0, 360)}${suffix}`;
+    params.set("diagnostics", redactDiagnosticText(tiny, ctx.extraSecrets ?? []));
     url = `${GITHUB_ISSUES_URL}/new?${params.toString()}`;
   }
   return url;

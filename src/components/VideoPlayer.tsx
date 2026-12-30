@@ -84,9 +84,11 @@ import {
   buildDashMpdBlobUrl,
   classifyCdnHostPriority,
   hasPlayableAvcStream,
+  probeEnvironmentCodecSupport,
   sortAndDedupeDurlUrls,
   type VideoCodecKind,
 } from "../services/mpdBuilder";
+import { formatMseSupport } from "../utils/diagnostics";
 import {
   STARTUP_TIMEOUT_MS,
   classifyPlaybackError,
@@ -1114,6 +1116,32 @@ export const VideoPlayer: React.FC<Props> = ({
       setIsBuffering(false);
       setHasFrame(false);
       setPlaybackError(info);
+      const videoEl = videoRef.current;
+      const safeHost = extractSafeHost(info.failedHost) || activeTrackMetaRef.current.videoHost || "";
+      useAppStore.getState().setLastPlaybackSnapshot({
+        source: "video",
+        playMode,
+        codec: activeCodecKindRef.current,
+        quality: activeQuality,
+        host: safeHost,
+        hasFrame: false,
+        isBuffering: false,
+        readyState: videoEl?.readyState ?? 0,
+        networkState: videoEl?.networkState ?? 0,
+        videoWidth: videoEl?.videoWidth ?? 0,
+        videoHeight: videoEl?.videoHeight ?? 0,
+        bufferedSec: 0,
+        videoChunks: videoChunksLoadedRef.current,
+        audioChunks: audioChunksLoadedRef.current,
+        mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
+        updatedAtSecs: Math.floor(Date.now() / 1000),
+      });
+      useAppStore
+        .getState()
+        .recordFrontendPlaybackError(
+          "player_playurl",
+          `mode=${playMode} codec=${activeCodecKindRef.current} host=${safeHost || "-"} label=${info.label} detail=${info.detail}`
+        );
     }
   }, [playUrlError, localTaskId, isMock, playMode]);
 
@@ -1204,9 +1232,54 @@ export const VideoPlayer: React.FC<Props> = ({
     const mySession = ++sessionSeqRef.current;
     let disposed = false;
     let failureHandled = false;
+    let firstFrameReported = false;
     let cleanupMpd: (() => void) | null = null;
     let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
     let nativeErrHandler: (() => void) | null = null;
+
+    const mseSupportText = formatMseSupport(probeEnvironmentCodecSupport());
+    const computeBufferedSec = (): number => {
+      try {
+        const ranges = videoEl.buffered;
+        if (!ranges || ranges.length === 0) return 0;
+        const ct = videoEl.currentTime || 0;
+        for (let i = 0; i < ranges.length; i++) {
+          const s = ranges.start(i);
+          const e = ranges.end(i);
+          if (ct >= s && ct <= e) return Math.max(0, e - ct);
+        }
+        return Math.max(0, ranges.end(ranges.length - 1) - ct);
+      } catch {
+        return 0;
+      }
+    };
+    const reportSnapshot = (opts: {
+      hasFrame: boolean;
+      isBuffering: boolean;
+      host?: string;
+      codec?: string;
+    }) => {
+      const rawHost = opts.host ?? activeTrackMetaRef.current.videoHost;
+      const safeHost = extractSafeHost(rawHost) || rawHost || "";
+      useAppStore.getState().setLastPlaybackSnapshot({
+        source: "video",
+        playMode,
+        codec: opts.codec || activeCodecKindRef.current,
+        quality: activeQuality,
+        host: safeHost,
+        hasFrame: opts.hasFrame,
+        isBuffering: opts.isBuffering,
+        readyState: videoEl.readyState,
+        networkState: videoEl.networkState,
+        videoWidth: videoEl.videoWidth,
+        videoHeight: videoEl.videoHeight,
+        bufferedSec: computeBufferedSec(),
+        videoChunks: videoChunksLoadedRef.current,
+        audioChunks: audioChunksLoadedRef.current,
+        mseSupport: mseSupportText,
+        updatedAtSecs: Math.floor(Date.now() / 1000),
+      });
+    };
 
     videoChunksLoadedRef.current = 0;
     audioChunksLoadedRef.current = 0;
@@ -1262,6 +1335,10 @@ export const VideoPlayer: React.FC<Props> = ({
         setIsBuffering(false);
         setBufferingDetail(null);
         setPlaybackError(null);
+        if (!firstFrameReported) {
+          firstFrameReported = true;
+          reportSnapshot({ hasFrame: true, isBuffering: false });
+        }
       }
     };
     const onFirstFrame = () => {
@@ -1273,6 +1350,10 @@ export const VideoPlayer: React.FC<Props> = ({
         setIsBuffering(false);
         setBufferingDetail(null);
         setPlaybackError(null);
+        if (!firstFrameReported) {
+          firstFrameReported = true;
+          reportSnapshot({ hasFrame: true, isBuffering: false });
+        }
       }
     };
     videoEl.addEventListener("loadedmetadata", restorePos, { once: true });
@@ -1283,6 +1364,20 @@ export const VideoPlayer: React.FC<Props> = ({
       if (disposed || failureHandled || sessionSeqRef.current !== mySession) return;
       failureHandled = true;
       clearWatchdog();
+
+      const failedHostSafe =
+        extractSafeHost(info.failedHost) || info.failedHost || activeTrackMetaRef.current.videoHost || "";
+      reportSnapshot({
+        hasFrame: false,
+        isBuffering: false,
+        host: failedHostSafe,
+      });
+      useAppStore
+        .getState()
+        .recordFrontendPlaybackError(
+          `player_${info.category}`,
+          `mode=${playMode} codec=${activeCodecKindRef.current} host=${failedHostSafe || "-"} ready=${videoEl.readyState} size=${videoEl.videoWidth}x${videoEl.videoHeight} label=${info.label} detail=${info.detail}`
+        );
 
       if (videoEl.currentTime > 3 && resumeTimeRef.current === null) {
         resumeTimeRef.current = videoEl.currentTime;
@@ -1437,6 +1532,12 @@ export const VideoPlayer: React.FC<Props> = ({
         bitrateKbps: 0,
         proxyUrl: localUrl,
       });
+      reportSnapshot({
+        hasFrame: false,
+        isBuffering: true,
+        host: "127.0.0.1",
+        codec: "local",
+      });
       void videoEl.play().catch(() => {});
     } else if (playMode === "dash" && playUrlData?.dash) {
       if (videoEl.getAttribute("src")) {
@@ -1512,6 +1613,12 @@ export const VideoPlayer: React.FC<Props> = ({
         });
         player.initialize(videoEl, mpdResult.mpdUrl, true);
         dashPlayerRef.current = player;
+        reportSnapshot({
+          hasFrame: false,
+          isBuffering: true,
+          host: mpdResult.videoHost,
+          codec: mpdResult.codecKind,
+        });
 
         bindNativeError();
         startFirstFrameWatchdog();
@@ -1552,6 +1659,12 @@ export const VideoPlayer: React.FC<Props> = ({
         bitrateKbps: 0,
         proxyUrl: proxied,
       });
+      reportSnapshot({
+        hasFrame: false,
+        isBuffering: true,
+        host: mp4Host,
+        codec: "mp4",
+      });
       void videoEl.play().catch((err: any) => {
         if (err?.name === "NotAllowedError") {
           videoEl.muted = true;
@@ -1562,12 +1675,18 @@ export const VideoPlayer: React.FC<Props> = ({
     } else if (playUrlData) {
       setIsBuffering(false);
       setHasFrame(false);
-      setPlaybackError(
-        classifyPlaybackError({
-          source: "empty",
-          rawMessage: "接口未返回可用的 DASH 或 MP4 播放地址",
-        })
-      );
+      const emptyInfo = classifyPlaybackError({
+        source: "empty",
+        rawMessage: "接口未返回可用的 DASH 或 MP4 播放地址",
+      });
+      setPlaybackError(emptyInfo);
+      reportSnapshot({ hasFrame: false, isBuffering: false });
+      useAppStore
+        .getState()
+        .recordFrontendPlaybackError(
+          "player_empty",
+          `mode=${playMode} codec=${activeCodecKindRef.current} host=- label=${emptyInfo.label} detail=${emptyInfo.detail}`
+        );
     }
 
     return () => {

@@ -159,6 +159,7 @@ export const BiliImage: React.FC<BiliImageProps> = ({
           );
           setAttemptIdx(nextIdx);
           if (exhausted) {
+            useAppStore.getState().incrementImageFallbackExhausted();
             onFinalError?.();
           }
         }

@@ -2564,6 +2564,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                 try {
                   const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
                   const report = await apiGetDiagnosticReport();
+                  const appSnap = useAppStore.getState();
                   const url = buildGithubBugReportUrl(report, {
                     appVersion: appVer,
                     ffmpeg: report?.ffmpeg ?? ffmpegStatus,
@@ -2573,6 +2574,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     accentTheme: activeAccentTheme,
                     codecPreference: settings.codecPreference,
                     autoMiniOnTabLeave: activeAutoMiniMode,
+                    lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
+                    frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
+                    imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   await apiOpenFeedbackUrl(url);
@@ -2610,6 +2614,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                 try {
                   const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
                   const report = await apiGetDiagnosticReport();
+                  const appSnap = useAppStore.getState();
                   const text = buildFullDiagnosticText(report, {
                     appVersion: appVer,
                     ffmpeg: report?.ffmpeg ?? ffmpegStatus,
@@ -2619,6 +2624,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     accentTheme: activeAccentTheme,
                     codecPreference: settings.codecPreference,
                     autoMiniOnTabLeave: activeAutoMiniMode,
+                    lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
+                    frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
+                    imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
@@ -2649,6 +2657,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                 try {
                   const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
                   const report = await apiGetDiagnosticReport();
+                  const appSnap = useAppStore.getState();
                   const text = buildFullDiagnosticText(report, {
                     appVersion: appVer,
                     ffmpeg: report?.ffmpeg ?? ffmpegStatus,
@@ -2658,6 +2667,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     accentTheme: activeAccentTheme,
                     codecPreference: settings.codecPreference,
                     autoMiniOnTabLeave: activeAutoMiniMode,
+                    lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
+                    frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
+                    imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   await navigator.clipboard.writeText(text);
@@ -2677,6 +2689,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
               onClick={async () => {
                 try {
                   const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+                  const appSnap = useAppStore.getState();
                   const summary = buildVersionEnvText({
                     appVersion: appVer,
                     ffmpeg: ffmpegStatus,
@@ -2686,6 +2699,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
                     accentTheme: activeAccentTheme,
                     codecPreference: settings.codecPreference,
                     autoMiniOnTabLeave: activeAutoMiniMode,
+                    lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
+                    frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
+                    imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
                     extraSecrets: buildDiagnosticExtraSecrets(settings),
                   });
                   await navigator.clipboard.writeText(summary);

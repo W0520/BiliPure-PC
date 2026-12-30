@@ -130,6 +130,7 @@ export const LeftRail: React.FC = () => {
       apiGetFfmpegStatus(),
     ]);
     const s = localData.settings;
+    const appSnap = useAppStore.getState();
     return {
       report,
       ctx: {
@@ -141,6 +142,9 @@ export const LeftRail: React.FC = () => {
         accentTheme: s.accentTheme,
         codecPreference: s.codecPreference,
         autoMiniOnTabLeave: s.autoMiniOnTabLeave,
+        lastPlaybackSnapshot: appSnap.lastPlaybackSnapshot,
+        frontendPlaybackErrors: appSnap.frontendPlaybackErrors,
+        imageFallbackExhaustedCount: appSnap.imageFallbackExhaustedCount,
         extraSecrets: buildDiagnosticExtraSecrets(s),
       },
     };

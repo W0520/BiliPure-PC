@@ -104,10 +104,92 @@ jobs:
       - name: Build Tauri NSIS installer and Release binary
         run: npx tauri build --bundles nsis
 
-      - name: Assemble 5-file flat portable ZIP and collect NSIS installer
+      - name: Assemble flat portable ZIP and collect NSIS installer
         run: |
           $ErrorActionPreference = "Stop"
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          function Get-PeImportedDlls {
+            param([Parameter(Mandatory = $true)][string]$Path)
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 0x40) { throw "File too small to be a valid PE: $Path" }
+            if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Missing MZ header in PE: $Path" }
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+            if ($peOffset -lt 0 -or ($peOffset + 24) -gt $bytes.Length) { throw "Invalid PE offset in $Path" }
+            if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+              throw "Missing PE signature in $Path"
+            }
+
+            $numSections = [System.BitConverter]::ToUInt16($bytes, $peOffset + 6)
+            $optSize = [System.BitConverter]::ToUInt16($bytes, $peOffset + 20)
+            $optOffset = $peOffset + 24
+            $magic = [System.BitConverter]::ToUInt16($bytes, $optOffset)
+            if ($magic -eq 0x10B) {
+              $dataDirOffset = $optOffset + 96
+            } elseif ($magic -eq 0x20B) {
+              $dataDirOffset = $optOffset + 112
+            } else {
+              throw "Unsupported PE optional header magic: 0x$($magic.ToString('X'))"
+            }
+
+            $importRva = [System.BitConverter]::ToUInt32($bytes, $dataDirOffset + 8)
+            if ($importRva -eq 0) { return @() }
+
+            $secOffset = $optOffset + $optSize
+            $sections = @()
+            for ($i = 0; $i -lt $numSections; $i++) {
+              $s = $secOffset + ($i * 40)
+              $vSize = [System.BitConverter]::ToUInt32($bytes, $s + 8)
+              $vAddr = [System.BitConverter]::ToUInt32($bytes, $s + 12)
+              $rSize = [System.BitConverter]::ToUInt32($bytes, $s + 16)
+              $rPtr = [System.BitConverter]::ToUInt32($bytes, $s + 20)
+              $sections += [PSCustomObject]@{
+                VirtualAddress   = $vAddr
+                VirtualSize      = [Math]::Max($vSize, $rSize)
+                PointerToRawData = $rPtr
+                SizeOfRawData    = $rSize
+              }
+            }
+
+            $rvaToOffset = {
+              param([uint32]$rva)
+              foreach ($sec in $sections) {
+                $end = $sec.VirtualAddress + $sec.VirtualSize
+                if ($rva -ge $sec.VirtualAddress -and $rva -lt $end) {
+                  $off = $sec.PointerToRawData + ($rva - $sec.VirtualAddress)
+                  if ($off -lt $bytes.Length) { return [int]$off }
+                }
+              }
+              return -1
+            }
+
+            $impOff = & $rvaToOffset $importRva
+            if ($impOff -lt 0) { return @() }
+
+            $dlls = New-Object System.Collections.Generic.List[string]
+            while (($impOff + 20) -le $bytes.Length) {
+              $origFirstThunk = [System.BitConverter]::ToUInt32($bytes, $impOff)
+              $timeDateStamp  = [System.BitConverter]::ToUInt32($bytes, $impOff + 4)
+              $forwarderChain = [System.BitConverter]::ToUInt32($bytes, $impOff + 8)
+              $nameRva        = [System.BitConverter]::ToUInt32($bytes, $impOff + 12)
+              $firstThunk     = [System.BitConverter]::ToUInt32($bytes, $impOff + 16)
+              if ($origFirstThunk -eq 0 -and $timeDateStamp -eq 0 -and $forwarderChain -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
+                break
+              }
+              if ($nameRva -ne 0) {
+                $nameOff = & $rvaToOffset $nameRva
+                if ($nameOff -ge 0) {
+                  $end = $nameOff
+                  while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+                  if ($end -gt $nameOff) {
+                    $dlls.Add([System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff))
+                  }
+                }
+              }
+              $impOff += 20
+            }
+            return $dlls.ToArray()
+          }
 
           $ver = "${{ steps.meta.outputs.version }}"
           $outDir = "release-artifacts"
@@ -124,54 +206,82 @@ jobs:
           }
 
           $dllPath = Join-Path $releaseDir "WebView2Loader.dll"
-          if (-not (Test-Path -LiteralPath $dllPath)) {
+          $includeWebView2Dll = $false
+          if (Test-Path -LiteralPath $dllPath) {
+            $includeWebView2Dll = $true
+          } else {
             Write-Host "WebView2Loader.dll not directly under $releaseDir, searching recursively..."
             $foundDlls = @(Get-ChildItem -LiteralPath $releaseDir -Recurse -Filter "WebView2Loader.dll" -File -ErrorAction SilentlyContinue)
-            if ($foundDlls.Count -eq 0) {
-              throw "WebView2Loader.dll was not found anywhere under $releaseDir"
-            }
-            $x64Dll = $foundDlls | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-            if ($null -ne $x64Dll) {
-              $dllPath = $x64Dll.FullName
+            if ($foundDlls.Count -gt 0) {
+              $x64Dll = $foundDlls | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+              if ($null -ne $x64Dll) {
+                $dllPath = $x64Dll.FullName
+              } else {
+                $dllPath = $foundDlls[0].FullName
+              }
+              $includeWebView2Dll = $true
             } else {
-              $dllPath = $foundDlls[0].FullName
+              $resolvedExe = (Resolve-Path -LiteralPath $exePath).Path
+              $importedDlls = @(Get-PeImportedDlls -Path $resolvedExe)
+              Write-Host "PE imported DLLs ($($importedDlls.Count)): $($importedDlls -join ', ')"
+              $requiresLoader = @($importedDlls | Where-Object { $_ -ieq "WebView2Loader.dll" })
+              if ($requiresLoader.Count -gt 0) {
+                throw "bilipure-pc.exe imports WebView2Loader.dll, but WebView2Loader.dll was not found anywhere under $releaseDir"
+              }
+              Write-Host "WebView2Loader is statically linked into bilipure-pc.exe; assembling 4-file flat portable ZIP."
             }
           }
-          Write-Host "Using WebView2Loader.dll from: $dllPath"
 
           Copy-Item -LiteralPath $exePath -Destination (Join-Path $stagingDir "bilipure-pc.exe") -Force
-          Copy-Item -LiteralPath $dllPath -Destination (Join-Path $stagingDir "WebView2Loader.dll") -Force
           Copy-Item -LiteralPath "run-bilipure.bat" -Destination (Join-Path $stagingDir "run-bilipure.bat") -Force
           Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stagingDir "README.md") -Force
           Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination (Join-Path $stagingDir "THIRD_PARTY_NOTICES.md") -Force
+
+          if ($includeWebView2Dll) {
+            Write-Host "Using WebView2Loader.dll from: $dllPath"
+            Copy-Item -LiteralPath $dllPath -Destination (Join-Path $stagingDir "WebView2Loader.dll") -Force
+            [string[]]$expectedFiles = @(
+              "README.md",
+              "THIRD_PARTY_NOTICES.md",
+              "WebView2Loader.dll",
+              "bilipure-pc.exe",
+              "run-bilipure.bat"
+            )
+          } else {
+            [string[]]$expectedFiles = @(
+              "README.md",
+              "THIRD_PARTY_NOTICES.md",
+              "bilipure-pc.exe",
+              "run-bilipure.bat"
+            )
+          }
 
           $zipName = "BiliPure-PC-v$ver-win64-portable.zip"
           $zipPath = Join-Path $outDir $zipName
           Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
-          $expectedFiles = @(
-            "README.md",
-            "THIRD_PARTY_NOTICES.md",
-            "WebView2Loader.dll",
-            "bilipure-pc.exe",
-            "run-bilipure.bat"
-          )
           $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
           try {
-            $entries = @($zip.Entries | ForEach-Object { $_.FullName })
+            [string[]]$entries = @($zip.Entries | ForEach-Object { [string]$_.FullName })
           } finally {
             $zip.Dispose()
           }
           Remove-Item -LiteralPath $stagingDir -Recurse -Force
 
-          $sortedEntries = @($entries | Sort-Object)
-          Write-Host "Portable ZIP entries ($($sortedEntries.Count)): $($sortedEntries -join ', ')"
-          if (($sortedEntries.Count -ne 5) -or (($sortedEntries -join '|') -ne ($expectedFiles -join '|'))) {
-            throw "Portable ZIP must contain exactly 5 flat root files ($($expectedFiles -join ', ')), got: $($sortedEntries -join ', ')"
+          [Array]::Sort($entries, [System.StringComparer]::Ordinal)
+          [Array]::Sort($expectedFiles, [System.StringComparer]::Ordinal)
+          Write-Host "Portable ZIP entries ($($entries.Count)): $($entries -join ', ')"
+          if (($entries.Count -ne $expectedFiles.Count) -or (($entries -join '|') -ne ($expectedFiles -join '|'))) {
+            throw "Portable ZIP must contain exactly $($expectedFiles.Count) flat root files ($($expectedFiles -join ', ')), got: $($entries -join ', ')"
           }
 
           $nsisDir = "src-tauri/target/release/bundle/nsis"
-          $nsisFiles = @(Get-ChildItem -LiteralPath $nsisDir -Filter "*-setup.exe" -File -ErrorAction Stop)
+          if (-not (Test-Path -LiteralPath $nsisDir)) {
+            throw "Missing NSIS output directory: $nsisDir"
+          }
+          $allNsisItems = @(Get-ChildItem -LiteralPath $nsisDir -File -ErrorAction Stop)
+          Write-Host "Files in $nsisDir ($($allNsisItems.Count)): $(($allNsisItems | ForEach-Object { $_.Name }) -join ', ')"
+          $nsisFiles = @($allNsisItems | Where-Object { $_.Name -like "*-setup.exe" })
           if ($nsisFiles.Count -ne 1) {
             throw "Expected exactly 1 NSIS *-setup.exe installer under $nsisDir, found $($nsisFiles.Count)."
           }
