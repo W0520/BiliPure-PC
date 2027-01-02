@@ -4,6 +4,7 @@ pub mod ai_companion;
 pub mod ai_sponsor;
 pub mod app_error;
 pub mod bili_client;
+pub mod bili_protocol;
 pub mod cache;
 pub mod commands;
 pub mod crypto;
@@ -251,7 +252,6 @@ mod workarea_hook {
     use super::compute_workarea_minmax;
     use std::ffi::c_void;
     use std::mem;
-    use std::ptr;
 
     const WM_GETMINMAXINFO: u32 = 0x0024;
     const WM_WINDOWPOSCHANGING: u32 = 0x0046;
@@ -414,11 +414,12 @@ mod workarea_hook {
             let raw = hwnd.0 as *mut c_void;
             if !raw.is_null() {
                 unsafe {
-                    let _ = SetWindowSubclass(raw, Some(workarea_subclass_proc), SUBCLASS_ID, 0);
+                    if SetWindowSubclass(raw, Some(workarea_subclass_proc), SUBCLASS_ID, 0) == 0 {
+                        eprintln!("[workarea_hook] SetWindowSubclass 安装失败");
+                    }
                 }
             }
         }
-        let _ = ptr::null::<c_void>();
     }
 }
 
@@ -527,7 +528,7 @@ fn ensure_webview2_compat_env() {
             return;
         };
         let path = std::path::PathBuf::from(appdata)
-            .join("com.bilipure.pc")
+            .join(crate::bili_protocol::APP_IDENTIFIER)
             .join("local_data.json");
         let disable_gpu = read_disable_gpu_flag_from_local_data(&path);
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
@@ -561,6 +562,10 @@ pub fn run() {
 
             let storage = Arc::new(AppStorage::load_or_init(app_data_dir)?);
             let diagnostics = Arc::new(diagnostics::DiagnosticLogBuffer::new());
+            let stale_tmp_dir = storage.app_data_dir.clone();
+            std::thread::spawn(move || {
+                whisper_asr::cleanup_stale_whisper_tmp(&stale_tmp_dir);
+            });
 
             let proxy_info = tauri::async_runtime::block_on(async {
                 proxy::start_proxy_server(Arc::clone(&storage), Arc::clone(&diagnostics)).await
@@ -628,7 +633,18 @@ pub fn run() {
                         let state = app_handle.state::<AppState>();
                         state.global_hotkeys.clear();
                         let lm = Arc::clone(&state.live_danmaku);
-                        tauri::async_runtime::block_on(lm.stop_all());
+                        let _ = tauri::async_runtime::block_on(async {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                subtitle_translator::cancel_all_translations(),
+                            )
+                            .await;
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                lm.stop_all(),
+                            )
+                            .await
+                        });
                         app_handle.exit(0);
                     }
                     _ => {}
@@ -657,15 +673,26 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let behavior = tauri::async_runtime::block_on(state.storage.get_close_behavior());
-                if behavior == "tray" {
+                // 无锁读取原子缓存，彻底消除窗口事件回调中的 block_on 死锁风险
+                if state.storage.get_close_behavior_cached() == "tray" {
                     let _ = window.app_handle().save_window_state(window_state_flags());
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
                     state.global_hotkeys.clear();
                     let lm = Arc::clone(&state.live_danmaku);
-                    tauri::async_runtime::block_on(lm.stop_all());
+                    let _ = tauri::async_runtime::block_on(async {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            subtitle_translator::cancel_all_translations(),
+                        )
+                        .await;
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            lm.stop_all(),
+                        )
+                        .await
+                    });
                 }
             }
         })

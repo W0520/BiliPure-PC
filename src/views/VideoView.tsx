@@ -359,11 +359,17 @@ export const VideoView: React.FC<Props> = ({
     sponsorDebugLog: localData.settings.sponsorDebugLog,
   });
 
+  const prevCidRef = useRef<number | null>(null);
   // 播放流获取独立依赖 quality，切换清晰度不重拉弹幕与跳过片段
   useEffect(() => {
     if (!detail || !activeCid || localTaskId) return;
     let active = true;
     setPlayUrlError(null);
+    // 切换分 P 时立即清空上一分 P 的 playUrlData，避免新 cid 瞬时错播旧流并污染进度
+    if (prevCidRef.current !== null && prevCidRef.current !== activeCid) {
+      setPlayUrlData(null);
+    }
+    prevCidRef.current = activeCid;
 
     apiGetPlayUrl(detail.bvid, activeCid, quality, mockMode)
       .then((res) => {
@@ -539,8 +545,10 @@ export const VideoView: React.FC<Props> = ({
           onTimeUpdateExternal={(t) => setCurrentTime(t)}
           onPlaybackEnded={async () => {
             if (!detail) return;
-            if (autoEndedBvidRef.current === detail.bvid) return;
-            autoEndedBvidRef.current = detail.bvid;
+            const endedBvid = detail.bvid;
+            const endedCid = activeCid;
+            if (autoEndedBvidRef.current === endedBvid) return;
+            autoEndedBvidRef.current = endedBvid;
 
             const {
               watchLaterItems,
@@ -552,17 +560,22 @@ export const VideoView: React.FC<Props> = ({
             } = useAppStore.getState();
 
             const matched = watchLaterItems.find(
-              (i) => (detail.aid > 0 && i.aid === detail.aid) || i.bvid === detail.bvid
+              (i) => (detail.aid > 0 && i.aid === detail.aid) || i.bvid === endedBvid
             );
             if (fromWatchLater || matched) {
               const effectiveAid = detail.aid || matched?.aid || 0;
               try {
-                await apiRemoveWatchLater(effectiveAid, mockMode, detail.bvid);
-                removeWatchLaterLocal(effectiveAid, detail.bvid);
+                await apiRemoveWatchLater(effectiveAid, mockMode, endedBvid);
+                removeWatchLaterLocal(effectiveAid, endedBvid);
                 showToast("已自动移出稍后再看", "success");
-              } catch {
-                // ignore silent cleanup failure
+              } catch (err) {
+                console.debug("[VideoView] 自动移出稍后再看失败:", err);
               }
+            }
+
+            // 异步返回后校验视频未切换，防止旧闭包触发错误连播
+            if (autoEndedBvidRef.current !== endedBvid || prevCidRef.current !== endedCid) {
+              return;
             }
 
             if (effectiveQueueId) {

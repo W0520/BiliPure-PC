@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use tokio::sync::RwLock;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -663,12 +666,107 @@ impl Default for LocalUserData {
     }
 }
 
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// 公共原子写盘工具函数：
+/// 1) 使用进程 PID + 单调序号生成唯一临时文件，杜绝多协程共用 `.json.tmp` 竞态；
+/// 2) 写入后执行 `sync_all()` 降低掉电半截文件风险；
+/// 3) Windows 上遇杀毒/索引器短占时重试 `rename` 最多 3 次；
+/// 4) 任何失败路径确保删除临时文件，不遗留 `.tmp` 垃圾。
+pub fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        std::io::Write::write_all(&mut f, bytes)
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("刷新临时文件落盘失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    const RETRY_DELAYS_MS: [u64; 3] = [25, 50, 100];
+    let mut last_err = None;
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "持久化数据落盘失败: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "未知错误".to_string())
+    ))
+}
+
+/// 当持久化 JSON 反序列化失败时，保留损坏现场备份（`<name>.corrupt-<ts>-<pid>-<seq>.bak`），避免静默覆写丢数据。
+fn backup_corrupt_json_file(path: &std::path::Path) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let backup_path =
+        path.with_file_name(format!("{file_name}.corrupt-{ts}-{}-{seq}.bak", std::process::id()));
+    if let Err(err) = fs::copy(path, &backup_path) {
+        eprintln!(
+            "[storage] 备份损坏配置文件失败 ({} -> {}): {err}",
+            path.display(),
+            backup_path.display()
+        );
+    } else {
+        eprintln!(
+            "[storage] 检测到配置文件损坏，已备份至 {}",
+            backup_path.display()
+        );
+    }
+}
+
+fn encode_close_behavior(behavior: &str) -> u8 {
+    if behavior == "tray" || behavior == "minimize_to_tray" {
+        1
+    } else {
+        0
+    }
+}
+
 pub struct AppStorage {
     pub app_data_dir: PathBuf,
     cookies_path: PathBuf,
     local_data_path: PathBuf,
     cookies: RwLock<CookieStoreData>,
     local_data: RwLock<LocalUserData>,
+    /// 供窗口 CloseRequested 同步回调无锁读取（0=exit, 1=tray/minimize_to_tray），消除事件循环 block_on
+    close_behavior_atomic: AtomicU8,
+    /// 串行化异步落盘顺序，防止旧快照晚于新快照写入磁盘
+    cookies_disk_lock: Arc<Mutex<()>>,
+    local_data_disk_lock: Arc<Mutex<()>>,
 }
 
 impl AppStorage {
@@ -680,10 +778,20 @@ impl AppStorage {
         let local_data_path = app_data_dir.join("local_data.json");
 
         let mut cookies = if cookies_path.exists() {
-            fs::read_to_string(&cookies_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<CookieStoreData>(&s).ok())
-                .unwrap_or_default()
+            match fs::read_to_string(&cookies_path) {
+                Ok(raw) => match serde_json::from_str::<CookieStoreData>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        eprintln!("[storage] cookies.json 解析失败: {err}");
+                        backup_corrupt_json_file(&cookies_path);
+                        CookieStoreData::default()
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[storage] cookies.json 读取失败: {err}");
+                    CookieStoreData::default()
+                }
+            }
         } else {
             CookieStoreData::default()
         };
@@ -713,10 +821,20 @@ impl AppStorage {
         cookies.cookies = decrypted_cookies;
 
         let mut local_data = if local_data_path.exists() {
-            fs::read_to_string(&local_data_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<LocalUserData>(&s).ok())
-                .unwrap_or_default()
+            match fs::read_to_string(&local_data_path) {
+                Ok(raw) => match serde_json::from_str::<LocalUserData>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        eprintln!("[storage] local_data.json 解析失败: {err}");
+                        backup_corrupt_json_file(&local_data_path);
+                        LocalUserData::default()
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[storage] local_data.json 读取失败: {err}");
+                    LocalUserData::default()
+                }
+            }
         } else {
             LocalUserData::default()
         };
@@ -832,12 +950,17 @@ impl AppStorage {
             local_data.settings.sponsor_v2_migrated = true;
         }
 
+        let close_behavior_atomic =
+            AtomicU8::new(encode_close_behavior(&local_data.settings.close_behavior));
         let storage = Self {
             app_data_dir,
             cookies_path,
             local_data_path,
             cookies: RwLock::new(cookies),
             local_data: RwLock::new(local_data),
+            close_behavior_atomic,
+            cookies_disk_lock: Arc::new(Mutex::new(())),
+            local_data_disk_lock: Arc::new(Mutex::new(())),
         };
 
         // 旧版明文凭据无感升级为 DPAPI 密文落盘
@@ -893,12 +1016,47 @@ impl AppStorage {
     fn atomic_write_json<T: Serialize>(path: &PathBuf, data: &T) -> Result<(), String> {
         let json = serde_json::to_string_pretty(data)
             .map_err(|e| format!("序列化本地数据失败: {e}"))?;
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json.as_bytes())
-            .map_err(|e| format!("写入临时文件失败: {e}"))?;
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("持久化数据落盘失败: {e}"))?;
-        Ok(())
+        atomic_write_bytes(path, json.as_bytes())
+    }
+
+    /// 在磁盘写锁内读取最新内存状态再落盘，彻底杜绝并发乱序覆盖与登出凭据复活
+    async fn flush_cookies_latest(&self) -> Result<(), String> {
+        let _disk_guard = self.cookies_disk_lock.lock().await;
+        let snapshot = self.cookies.read().await.clone();
+        let path = self.cookies_path.clone();
+        if snapshot.cookies.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                if path.exists() {
+                    let _ = fs::remove_file(&path);
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("清理 Cookie 文件线程异常: {e}"))?
+        } else {
+            tokio::task::spawn_blocking(move || Self::write_cookies_encrypted(&path, &snapshot))
+                .await
+                .map_err(|e| format!("持久化 Cookie 线程异常: {e}"))?
+        }
+    }
+
+    /// 在磁盘写锁内读取最新内存状态再落盘，保证磁盘与最新内存单调一致
+    async fn flush_local_data_latest(&self) -> Result<(), String> {
+        let _disk_guard = self.local_data_disk_lock.lock().await;
+        let snapshot = self.local_data.read().await.clone();
+        let path = self.local_data_path.clone();
+        tokio::task::spawn_blocking(move || Self::write_local_data_encrypted(&path, &snapshot))
+            .await
+            .map_err(|e| format!("持久化本地数据线程异常: {e}"))?
+    }
+
+    /// 无锁读取关闭行为缓存，专供窗口事件回调使用（0=exit, 1=tray）
+    pub fn get_close_behavior_cached(&self) -> &'static str {
+        if self.close_behavior_atomic.load(Ordering::Relaxed) == 1 {
+            "tray"
+        } else {
+            "exit"
+        }
     }
 
     pub async fn get_cookies_map(&self) -> HashMap<String, String> {
@@ -929,44 +1087,43 @@ impl AppStorage {
     }
 
     pub async fn upsert_cookies(&self, new_cookies: HashMap<String, String>) -> Result<(), String> {
-        let mut guard = self.cookies.write().await;
-        for (k, v) in new_cookies {
-            if !v.is_empty() {
-                guard.cookies.insert(k, v);
+        {
+            let mut guard = self.cookies.write().await;
+            for (k, v) in new_cookies {
+                if !v.is_empty() {
+                    guard.cookies.insert(k, v);
+                }
             }
         }
-        Self::write_cookies_encrypted(&self.cookies_path, &*guard)
+        self.flush_cookies_latest().await
     }
 
     pub async fn clear_auth_cookies(&self) -> Result<(), String> {
-        let mut guard = self.cookies.write().await;
-        const AUTH_KEYS: &[&str] = &[
-            "SESSDATA",
-            "bili_jct",
-            "DedeUserID",
-            "DedeUserID__ckMd5",
-            "sid",
-            "bili_ticket",
-            "bili_ticket_expires",
-            "refresh_token",
-            "ac_time_value",
-            "x-bili-gaia-vtoken",
-            "CURRENT_FNVAL",
-            "CURRENT_QUALITY",
-        ];
-        for key in AUTH_KEYS {
-            guard.cookies.remove(*key);
+        {
+            let mut guard = self.cookies.write().await;
+            const AUTH_KEYS: &[&str] = &[
+                "SESSDATA",
+                "bili_jct",
+                "DedeUserID",
+                "DedeUserID__ckMd5",
+                "sid",
+                "bili_ticket",
+                "bili_ticket_expires",
+                "refresh_token",
+                "ac_time_value",
+                "x-bili-gaia-vtoken",
+                "CURRENT_FNVAL",
+                "CURRENT_QUALITY",
+            ];
+            for key in AUTH_KEYS {
+                guard.cookies.remove(*key);
+            }
+            // 清理其余非设备指纹（buvid3/buvid4）键；若无其余数据则在 flush_cookies_latest 中直接移除 cookies.json
+            guard
+                .cookies
+                .retain(|k, _| matches!(k.as_str(), "buvid3" | "buvid4"));
         }
-        // 清理其余非设备指纹（buvid3/buvid4）键；若无其余数据则直接移除 cookies.json
-        guard
-            .cookies
-            .retain(|k, _| matches!(k.as_str(), "buvid3" | "buvid4"));
-        if guard.cookies.is_empty() {
-            let _ = fs::remove_file(&self.cookies_path);
-            Ok(())
-        } else {
-            Self::write_cookies_encrypted(&self.cookies_path, &*guard)
-        }
+        self.flush_cookies_latest().await
     }
 
     pub async fn get_local_data(&self) -> LocalUserData {
@@ -989,9 +1146,15 @@ impl AppStorage {
                 data.ui_preferences.mini_player_pos = None;
             }
         }
-        let mut guard = self.local_data.write().await;
-        *guard = data.clone();
-        Self::write_local_data_encrypted(&self.local_data_path, &*guard)?;
+        {
+            let mut guard = self.local_data.write().await;
+            self.close_behavior_atomic.store(
+                encode_close_behavior(&data.settings.close_behavior),
+                Ordering::Relaxed,
+            );
+            *guard = data.clone();
+        }
+        self.flush_local_data_latest().await?;
         Ok(data)
     }
 
@@ -1005,9 +1168,11 @@ impl AppStorage {
 
     #[allow(dead_code)]
     pub async fn save_window_bounds(&self, bounds: WindowBounds) -> Result<(), String> {
-        let mut guard = self.local_data.write().await;
-        guard.settings.window_bounds = Some(bounds);
-        Self::write_local_data_encrypted(&self.local_data_path, &*guard)
+        {
+            let mut guard = self.local_data.write().await;
+            guard.settings.window_bounds = Some(bounds);
+        }
+        self.flush_local_data_latest().await
     }
 
     #[allow(dead_code)]
@@ -1016,20 +1181,24 @@ impl AppStorage {
     }
 
     pub async fn upsert_download_task(&self, record: DownloadTaskRecord) -> Result<(), String> {
-        let mut guard = self.local_data.write().await;
-        if let Some(existing) = guard.download_tasks.iter_mut().find(|t| t.id == record.id) {
-            *existing = record;
-        } else {
-            guard.download_tasks.insert(0, record);
+        {
+            let mut guard = self.local_data.write().await;
+            if let Some(existing) = guard.download_tasks.iter_mut().find(|t| t.id == record.id) {
+                *existing = record;
+            } else {
+                guard.download_tasks.insert(0, record);
+            }
         }
-        Self::write_local_data_encrypted(&self.local_data_path, &*guard)
+        self.flush_local_data_latest().await
     }
 
     pub async fn remove_download_task(&self, id: &str) -> Result<Option<DownloadTaskRecord>, String> {
-        let mut guard = self.local_data.write().await;
-        let idx = guard.download_tasks.iter().position(|t| t.id == id);
-        let removed = idx.map(|i| guard.download_tasks.remove(i));
-        Self::write_local_data_encrypted(&self.local_data_path, &*guard)?;
+        let removed = {
+            let mut guard = self.local_data.write().await;
+            let idx = guard.download_tasks.iter().position(|t| t.id == id);
+            idx.map(|i| guard.download_tasks.remove(i))
+        };
+        self.flush_local_data_latest().await?;
         Ok(removed)
     }
 
@@ -1037,12 +1206,14 @@ impl AppStorage {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut guard = self.local_data.write().await;
-        let before = guard.download_tasks.len();
-        guard.download_tasks.retain(|t| !ids.contains(&t.id));
-        let removed = before.saturating_sub(guard.download_tasks.len());
+        let removed = {
+            let mut guard = self.local_data.write().await;
+            let before = guard.download_tasks.len();
+            guard.download_tasks.retain(|t| !ids.contains(&t.id));
+            before.saturating_sub(guard.download_tasks.len())
+        };
         if removed > 0 {
-            Self::write_local_data_encrypted(&self.local_data_path, &*guard)?;
+            self.flush_local_data_latest().await?;
         }
         Ok(removed)
     }
@@ -1128,7 +1299,7 @@ mod tests {
             "bvid": "BV1Q5411W7Zk",
             "title": "旧版历史记录",
             "pic": "https://i0.hdslb.com/a.jpg",
-            "ownerName": "阿森",
+            "ownerName": "示例UP主",
             "addedAt": 1700000000
         }"#;
         let item: LocalVideoItem = serde_json::from_str(legacy_json).expect("legacy item compat");
@@ -1795,5 +1966,83 @@ mod tests {
         let enabled: AppSettings =
             serde_json::from_str(r#"{"disableHardwareAcceleration":true}"#).unwrap();
         assert!(enabled.disable_hardware_acceleration);
+    }
+
+    #[test]
+    fn test_atomic_write_bytes_concurrent_and_corrupt_backup() {
+        let dir = std::env::temp_dir().join(format!("bilipure_atomic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("concurrent.json");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    let payload = format!(r#"{{"worker":{i},"iter":{j}}}"#);
+                    atomic_write_bytes(&p, payload.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = fs::read_to_string(&target).unwrap();
+        let _: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+        // 确认无残留 .tmp 文件
+        let tmp_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // 损坏 JSON 应自动生成 .corrupt-*.bak 备份
+        let bad_local = dir.join("local_data.json");
+        fs::write(&bad_local, b"{corrupt-json").unwrap();
+        let _ = AppStorage::load_or_init(dir.clone()).unwrap();
+        let bak_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("local_data.json.corrupt-") && n.ends_with(".bak")
+            })
+            .count();
+        assert!(bak_count >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_concurrent_upsert_and_clear_cookies_never_resurrect_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "bilipure_cookie_race_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let storage = Arc::new(AppStorage::load_or_init(dir.clone()).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut tasks = Vec::new();
+            for i in 0..10 {
+                let s = Arc::clone(&storage);
+                tasks.push(tokio::spawn(async move {
+                    let mut map = HashMap::new();
+                    map.insert("SESSDATA".to_string(), format!("sess_{i}"));
+                    s.upsert_cookies(map).await.unwrap();
+                }));
+            }
+            for h in tasks {
+                h.await.unwrap();
+            }
+            // 最终执行登出清理，磁盘与内存必须严格一致且不含 SESSDATA
+            storage.clear_auth_cookies().await.unwrap();
+            assert!(!storage.is_logged_in().await);
+            let reloaded = AppStorage::load_or_init(dir.clone()).unwrap();
+            assert!(!reloaded.is_logged_in().await);
+        });
+        let _ = fs::remove_dir_all(&dir);
     }
 }

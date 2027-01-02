@@ -120,11 +120,33 @@ interface LocalState {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPersistData: LocalUserData | null = null;
+
+function flushPendingPersist() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (!pendingPersistData) return;
+  const payload = pendingPersistData;
+  pendingPersistData = null;
+  void apiSaveLocalData(payload).catch((err) => {
+    console.warn("[localStore] 持久化本地数据失败:", err);
+  });
+}
+
 function schedulePersist(data: LocalUserData) {
+  pendingPersistData = data;
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    void apiSaveLocalData(data);
+    flushPendingPersist();
   }, 250);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", () => {
+    flushPendingPersist();
+  });
 }
 
 export function applyThemeToDom(theme: "light" | "dark") {

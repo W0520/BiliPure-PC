@@ -121,7 +121,9 @@ fn redact_kv_insensitive(input: &str, key: &str) -> String {
                 let mut val_start = after_key + sep.len_utf8();
                 // 跳过可选空白与前引号
                 while val_start < input.len() {
-                    let ch = input[val_start..].chars().next().unwrap();
+                    let Some(ch) = input[val_start..].chars().next() else {
+                        break;
+                    };
                     if ch.is_ascii_whitespace() {
                         out.push(ch);
                         val_start += ch.len_utf8();
@@ -135,7 +137,9 @@ fn redact_kv_insensitive(input: &str, key: &str) -> String {
                 }
                 let mut val_end = val_start;
                 while val_end < input.len() {
-                    let ch = input[val_end..].chars().next().unwrap();
+                    let Some(ch) = input[val_end..].chars().next() else {
+                        break;
+                    };
                     if is_value_char(ch) {
                         val_end += ch.len_utf8();
                     } else {
@@ -166,7 +170,9 @@ fn redact_bearer_tokens(input: &str) -> String {
         out.push_str(&input[cursor..val_start]);
         let mut val_end = val_start;
         while val_end < input.len() {
-            let ch = input[val_end..].chars().next().unwrap();
+            let Some(ch) = input[val_end..].chars().next() else {
+                break;
+            };
             if is_value_char(ch) {
                 val_end += ch.len_utf8();
             } else {
@@ -225,7 +231,9 @@ fn redact_sk_keys(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -234,40 +242,55 @@ fn redact_sk_keys(input: &str) -> String {
 
 fn redact_user_paths(input: &str) -> String {
     let mut result = input.to_string();
-    for marker in [
-        "\\Users\\",
-        "/Users/",
-        "\\users\\",
-        "/users/",
-        "/home/",
+    for (marker, sep_str) in [
+        ("\\users\\", "\\"),
+        ("/users/", "/"),
+        ("/home/", "/"),
+        ("%5cusers%5c", "%5c"),
+        ("%2fusers%2f", "%2f"),
     ] {
+        let lower = result.to_ascii_lowercase();
         let mut next = String::with_capacity(result.len());
         let mut cursor = 0;
-        let sep = if marker.contains('\\') { '\\' } else { '/' };
-        while let Some(rel) = result[cursor..].find(marker) {
+        let is_url_enc = sep_str.starts_with('%');
+        while let Some(rel) = lower[cursor..].find(marker) {
             let start = cursor + rel;
             let user_start = start + marker.len();
             next.push_str(&result[cursor..user_start]);
             let mut user_end = user_start;
             while user_end < result.len() {
-                let ch = result[user_end..].chars().next().unwrap();
-                if ch == '\\' || ch == '/' || ch.is_whitespace() || matches!(ch, '"' | '\'' | ':' | ';') {
+                if is_url_enc {
+                    let rem_lower = &lower[user_end..];
+                    if rem_lower.starts_with("%5c")
+                        || rem_lower.starts_with("%2f")
+                        || rem_lower.starts_with('&')
+                        || rem_lower.starts_with('#')
+                    {
+                        break;
+                    }
+                }
+                let Some(ch) = result[user_end..].chars().next() else {
+                    break;
+                };
+                if ch == '\\'
+                    || ch == '/'
+                    || ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | ':' | ';')
+                {
                     break;
                 }
                 user_end += ch.len_utf8();
             }
             let username = &result[user_start..user_end];
-            if username.eq_ignore_ascii_case("Public") || username.eq_ignore_ascii_case("Default") || username.is_empty() {
+            if username.eq_ignore_ascii_case("Public")
+                || username.eq_ignore_ascii_case("Default")
+                || username.is_empty()
+            {
                 next.push_str(username);
             } else {
                 next.push_str("<REDACTED>");
             }
-            if user_end < result.len() && result[user_end..].starts_with(sep) {
-                next.push(sep);
-                cursor = user_end + sep.len_utf8();
-            } else {
-                cursor = user_end;
-            }
+            cursor = user_end;
         }
         next.push_str(&result[cursor..]);
         result = next;
@@ -312,6 +335,18 @@ pub fn redact_sensitive_text(input: &str, extra_secrets: &[&str]) -> String {
         "whisperApiKey",
         "api_key",
         "apiKey",
+        "x-api-key",
+        "authorization",
+        "set-cookie",
+        "cookie",
+        "password",
+        "passwd",
+        "secret",
+        "csrf",
+        "session",
+        "buvid3",
+        "buvid4",
+        "sid",
         "token",
         "mid",
         "uid",
@@ -527,7 +562,8 @@ pub fn validate_feedback_url(raw: &str) -> Result<String, String> {
         return Err("仅允许打开 github.com 的反馈链接".to_string());
     }
     let path = parsed.path();
-    if path != "/W0520/BiliPure-PC/issues" && !path.starts_with("/W0520/BiliPure-PC/issues/") {
+    let prefix = crate::bili_protocol::GITHUB_ISSUES_PATH_PREFIX;
+    if path != prefix && !path.starts_with(&format!("{prefix}/")) {
         return Err("仅允许打开本项目 Issues 反馈页面".to_string());
     }
     Ok(parsed.to_string())
@@ -690,7 +726,7 @@ mod tests {
             "Cookie: SESSDATA=abc123_secret; bili_jct=xyz987_csrf\n",
             "Authorization: Bearer sk-1234567890abcdef\n",
             "proxy=http://127.0.0.1:43210/stream?token=secret_tok_999&url=x\n",
-            "path=C:\\Users\\森\\AppData\\Roaming\\bilipure\\cookies.json\n",
+            "path=C:\\Users\\测试用户\\AppData\\Roaming\\bilipure\\cookies.json\n",
             "pub=C:\\Users\\Public\\BiliPure-PC\\bilipure-pc.exe\n",
             "api=https://my-private-llm.internal/v1\n",
             "DedeUserID=987654321 mid=555666777\n",
@@ -707,7 +743,7 @@ mod tests {
             "xyz987_csrf",
             "sk-1234567890abcdef",
             "secret_tok_999",
-            "C:\\Users\\森\\",
+            "C:\\Users\\测试用户\\",
             "my-private-llm.internal",
             "987654321",
             "555666777",
@@ -904,5 +940,22 @@ mod tests {
             &buf,
         );
         assert!(r_shared.settings_summary.contains("whisperConfigured=true"));
+    }
+
+    #[test]
+    fn test_redact_extended_keys_and_encoded_paths() {
+        let raw = "x-api-key=secret_x1 authorization=basic_abc buvid3=BV3_12345 buvid4=BV4_98765 password=pw123 path=C:%5CUsers%5CSampleUser%5CAppData%5Cfile.json upper=C:\\USERS\\Bob\\a.txt";
+        let redacted = redact_sensitive_text(raw, &[]);
+        for secret in [
+            "secret_x1",
+            "basic_abc",
+            "BV3_12345",
+            "BV4_98765",
+            "pw123",
+            "SampleUser",
+            "Bob",
+        ] {
+            assert!(!redacted.contains(secret), "漏脱敏字段: {secret} in {redacted}");
+        }
     }
 }

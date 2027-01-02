@@ -128,6 +128,11 @@ fn load_disk_cache(app_data_dir: &Path) -> HashMap<String, CachedAiSponsorEntry>
     serde_json::from_str::<HashMap<String, CachedAiSponsorEntry>>(&raw).unwrap_or_default()
 }
 
+fn disk_cache_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn save_disk_cache(
     app_data_dir: &Path,
     mut cache: HashMap<String, CachedAiSponsorEntry>,
@@ -147,7 +152,7 @@ fn save_disk_cache(
     fs::create_dir_all(app_data_dir).map_err(|e| format!("创建 AI 识广缓存目录失败: {e}"))?;
     let json = serde_json::to_string_pretty(&cache)
         .map_err(|e| format!("序列化 AI 识广缓存失败: {e}"))?;
-    fs::write(cache_file_path(app_data_dir), json)
+    crate::storage::atomic_write_bytes(&cache_file_path(app_data_dir), json.as_bytes())
         .map_err(|e| format!("写入 AI 识广缓存失败: {e}"))
 }
 
@@ -576,17 +581,27 @@ pub async fn detect_ai_sponsor_segments(
                 format!("AI 识别出 {} 段恰饭/推广 ({elapsed_ms}ms)", segments.len())
             };
 
-            let mut disk_cache = load_disk_cache(&app_dir_owned);
-            disk_cache.insert(
-                cache_key.clone(),
-                CachedAiSponsorEntry {
-                    segments: segments.clone(),
-                    model: model_owned.clone(),
-                    updated_at: now_unix_secs(),
-                    detail: detail.clone(),
-                },
-            );
-            let _ = save_disk_cache(&app_dir_owned, disk_cache);
+            let entry = CachedAiSponsorEntry {
+                segments: segments.clone(),
+                model: model_owned.clone(),
+                updated_at: now_unix_secs(),
+                detail: detail.clone(),
+            };
+            {
+                // 串行化 load -> merge -> atomic_write 并置于 spawn_blocking，防止并发 Lost Update 与阻塞 tokio worker
+                let _lock = disk_cache_lock().lock().await;
+                let dir_clone = app_dir_owned.clone();
+                let key_clone = cache_key.clone();
+                if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                    let mut disk_cache = load_disk_cache(&dir_clone);
+                    disk_cache.insert(key_clone, entry);
+                    save_disk_cache(&dir_clone, disk_cache)
+                })
+                .await
+                {
+                    eprintln!("[ai_sponsor] 保存磁盘缓存失败: {err}");
+                }
+            }
 
             Ok(AiSponsorDetectResponse {
                 status: if segments.is_empty() {

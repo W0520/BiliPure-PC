@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -182,13 +182,20 @@ pub fn write_cached_transcript(
     let dir = whisper_cache_dir(app_data_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("创建语音转写缓存目录失败: {e}"))?;
     let path = whisper_cache_path(app_data_dir, &result.bvid, result.cid);
-    let tmp = path.with_extension("json.tmp");
     let mut disk_copy = result.clone();
     disk_copy.from_cache = false;
     let json = serde_json::to_string_pretty(&disk_copy)
         .map_err(|e| format!("序列化语音转写缓存失败: {e}"))?;
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入语音转写缓存临时文件失败: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("保存语音转写缓存失败: {e}"))
+    crate::storage::atomic_write_bytes(&path, json.as_bytes())
+        .map_err(|e| format!("保存语音转写缓存失败: {e}"))
+}
+
+/// 应用启动时清理上次异常退出/崩溃遗留的 `whisper_tmp/*` 临时目录
+pub fn cleanup_stale_whisper_tmp(app_data_dir: &Path) {
+    let tmp_dir = app_data_dir.join(TMP_DIR_NAME);
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
 }
 
 pub fn clear_whisper_cache(app_data_dir: &Path) {
@@ -358,16 +365,6 @@ fn extract_play_duration_secs(play_data: &Value) -> Option<f64> {
         .map(|ms| ms / 1000.0)
 }
 
-fn new_ffmpeg_command() -> Command {
-    let mut cmd = Command::new("ffmpeg");
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
 /// 从 `ffmpeg -i <file>` 的 stderr 输出中解析 `Duration: HH:MM:SS.xx`
 pub fn parse_ffmpeg_duration_secs(stderr: &str) -> Option<f64> {
     let marker = "Duration:";
@@ -377,26 +374,56 @@ pub fn parse_ffmpeg_duration_secs(stderr: &str) -> Option<f64> {
     parse_timestamp_str(token)
 }
 
-fn probe_media_duration_secs(path: &Path) -> Option<f64> {
-    let output = new_ffmpeg_command()
-        .arg("-hide_banner")
-        .arg("-i")
-        .arg(path)
+/// 带超时与 kill_on_drop 的异步 FFmpeg 执行封装，防止损坏流挂死占满线程或残留孤儿进程
+async fn run_ffmpeg_with_timeout(
+    args: &[String],
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .kill_on_drop(true);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("调用 FFmpeg {label}失败: {e}"))?;
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res.map_err(|e| format!("等待 FFmpeg {label}失败: {e}")),
+        Err(_) => Err(format!(
+            "FFmpeg {label}超时（超过 {} 秒），已自动终止子进程",
+            timeout.as_secs()
+        )),
+    }
+}
+
+async fn probe_media_duration_secs(path: &Path) -> Option<f64> {
+    let args = vec![
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = run_ffmpeg_with_timeout(&args, Duration::from_secs(15), "探测时长")
+        .await
         .ok()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     parse_ffmpeg_duration_secs(&stderr)
 }
 
-fn prepare_audio_chunks_blocking(
+async fn prepare_audio_chunks(
     source_path: &Path,
     work_dir: &Path,
     ffmpeg_available: bool,
     play_duration_secs: Option<f64>,
 ) -> Result<Vec<AudioChunk>, String> {
-    let source_size = fs::metadata(source_path)
+    let source_size = tokio::fs::metadata(source_path)
+        .await
         .map_err(|e| format!("读取已下载音频文件信息失败: {e}"))?
         .len();
     if source_size == 0 {
@@ -421,27 +448,26 @@ fn prepare_audio_chunks_blocking(
 
     // 统一转码为单声道 16kHz 32kbps MP3（约 240 KB/分钟）
     let compressed_path = work_dir.join("compressed.mp3");
-    let status = new_ffmpeg_command()
-        .arg("-y")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(source_path)
-        .arg("-vn")
-        .arg("-ac")
-        .arg("1")
-        .arg("-ar")
-        .arg("16000")
-        .arg("-b:a")
-        .arg("32k")
-        .arg("-f")
-        .arg("mp3")
-        .arg(&compressed_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("调用 FFmpeg 压缩音频失败: {e}"))?;
+    let transcode_args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        source_path.to_string_lossy().into_owned(),
+        "-vn".to_string(),
+        "-ac".to_string(),
+        "1".to_string(),
+        "-ar".to_string(),
+        "16000".to_string(),
+        "-b:a".to_string(),
+        "32k".to_string(),
+        "-f".to_string(),
+        "mp3".to_string(),
+        compressed_path.to_string_lossy().into_owned(),
+    ];
+    let status = run_ffmpeg_with_timeout(&transcode_args, Duration::from_secs(180), "压缩音频")
+        .await?;
 
     if !status.status.success() {
         let stderr = String::from_utf8_lossy(&status.stderr);
@@ -451,7 +477,8 @@ fn prepare_audio_chunks_blocking(
         ));
     }
 
-    let compressed_size = fs::metadata(&compressed_path)
+    let compressed_size = tokio::fs::metadata(&compressed_path)
+        .await
         .map_err(|e| format!("读取压缩音频信息失败: {e}"))?
         .len();
     if compressed_size == 0 {
@@ -459,7 +486,9 @@ fn prepare_audio_chunks_blocking(
     }
 
     if compressed_size <= FFMPEG_SEGMENT_THRESHOLD_BYTES {
-        let dur = probe_media_duration_secs(&compressed_path).or(play_duration_secs);
+        let dur = probe_media_duration_secs(&compressed_path)
+            .await
+            .or(play_duration_secs);
         return Ok(vec![AudioChunk {
             path: compressed_path,
             offset_secs: 0.0,
@@ -471,26 +500,24 @@ fn prepare_audio_chunks_blocking(
 
     // 超过 23 MB 时按 20 分钟切分为多段（-c copy 无损极速切分）
     let chunk_pattern = work_dir.join("chunk_%03d.mp3");
-    let seg_out = new_ffmpeg_command()
-        .arg("-y")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(&compressed_path)
-        .arg("-f")
-        .arg("segment")
-        .arg("-segment_time")
-        .arg(FFMPEG_SEGMENT_SECONDS.to_string())
-        .arg("-reset_timestamps")
-        .arg("1")
-        .arg("-c")
-        .arg("copy")
-        .arg(&chunk_pattern)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("调用 FFmpeg 分段失败: {e}"))?;
+    let seg_args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        compressed_path.to_string_lossy().into_owned(),
+        "-f".to_string(),
+        "segment".to_string(),
+        "-segment_time".to_string(),
+        FFMPEG_SEGMENT_SECONDS.to_string(),
+        "-reset_timestamps".to_string(),
+        "1".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        chunk_pattern.to_string_lossy().into_owned(),
+    ];
+    let seg_out = run_ffmpeg_with_timeout(&seg_args, Duration::from_secs(180), "分段").await?;
 
     if !seg_out.status.success() {
         let stderr = String::from_utf8_lossy(&seg_out.stderr);
@@ -524,7 +551,7 @@ fn prepare_audio_chunks_blocking(
         if size > MAX_UPLOAD_BYTES {
             return Err("音频分段后仍超过 24 MB 上限，无法上传转写".to_string());
         }
-        let dur = probe_media_duration_secs(&path);
+        let dur = probe_media_duration_secs(&path).await;
         chunks.push(AudioChunk {
             path,
             offset_secs,
@@ -1103,18 +1130,9 @@ pub async fn transcribe_video_audio(
             total_chunks: None,
         });
 
-        let work_dir_path = work_dir.path.clone();
-        let src_for_blocking = source_path.clone();
-        let chunks = tokio::task::spawn_blocking(move || {
-            prepare_audio_chunks_blocking(
-                &src_for_blocking,
-                &work_dir_path,
-                ffmpeg_ok,
-                play_duration_secs,
-            )
-        })
-        .await
-        .map_err(|e| format!("音频预处理任务异常: {e}"))??;
+        let chunks =
+            prepare_audio_chunks(&source_path, &work_dir.path, ffmpeg_ok, play_duration_secs)
+                .await?;
 
         let http_client = build_ai_http_client(&endpoint, REQUEST_TIMEOUT_SECS)
             .map_err(|e| format!("初始化语音转写 HTTP 客户端失败: {e}"))?;
@@ -1171,7 +1189,13 @@ pub async fn transcribe_video_audio(
             updated_at: now_unix_secs(),
             from_cache: false,
         };
-        write_cached_transcript(&app_data_dir, &result)?;
+        let dir_for_write = app_data_dir.clone();
+        let result_for_write = result.clone();
+        tokio::task::spawn_blocking(move || {
+            write_cached_transcript(&dir_for_write, &result_for_write)
+        })
+        .await
+        .map_err(|e| format!("保存语音转写缓存线程异常: {e}"))??;
 
         on_progress(WhisperTranscribeProgressEvent {
             bvid: safe_bvid.clone(),

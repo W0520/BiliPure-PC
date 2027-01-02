@@ -538,6 +538,22 @@ pub async fn get_live_play_url(
     let data = body.get("data").unwrap_or(&Value::Null);
     let dto = extract_hls_candidates_from_play_info(room_id, data);
 
+    if dto.candidates.is_empty() {
+        let has_flv = data
+            .pointer("/playurl_info/playurl/stream")
+            .and_then(|v| v.as_array())
+            .is_some_and(|streams| {
+                streams.iter().any(|s| {
+                    s.get("protocol_name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http_stream"))
+                })
+            });
+        if has_flv {
+            return Err("该直播间当前仅下发 FLV 流，暂不支持纯净 HLS 播放".to_string());
+        }
+    }
+
     // 显式将所有候选流的 host 登记到代理流媒体白名单
     if !dto.candidates.is_empty() {
         client

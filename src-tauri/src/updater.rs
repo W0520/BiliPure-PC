@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
-const GITHUB_LATEST_API: &str = "https://api.github.com/repos/W0520/BiliPure-PC/releases/latest";
-const GITHUB_WEB_LATEST_URL: &str = "https://github.com/W0520/BiliPure-PC/releases/latest";
-const DEFAULT_RELEASES_PAGE: &str = "https://github.com/W0520/BiliPure-PC/releases";
+const GITHUB_LATEST_API: &str = crate::bili_protocol::GITHUB_LATEST_API_URL;
+const GITHUB_WEB_LATEST_URL: &str = crate::bili_protocol::GITHUB_WEB_LATEST_URL;
+const DEFAULT_RELEASES_PAGE: &str = crate::bili_protocol::GITHUB_RELEASES_PAGE_URL;
 const MAX_DOWNLOAD_BYTES: u64 = 120 * 1024 * 1024; // 120 MB
 const MAX_REDIRECT_HOPS: usize = 5;
 
@@ -608,6 +608,207 @@ fn verify_magic_bytes(path: &PathBuf, is_zip: bool) -> Result<(), String> {
 
 /// 生成 Windows 热更新替换重启 PowerShell 脚本（含最多 6 次、间隔 500ms 的文件锁重试）
 #[cfg(any(target_os = "windows", test))]
+/// 零依赖纯 Rust FIPS 180-4 流式增量 SHA-256 哈希器，避免大文件校验时整包读入内存
+struct Sha256Hasher {
+    state: [u32; 8],
+    bit_len: u64,
+    buffer: [u8; 64],
+    buf_len: usize,
+}
+
+impl Sha256Hasher {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            bit_len: 0,
+            buffer: [0u8; 64],
+            buf_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.bit_len = self.bit_len.wrapping_add((data.len() as u64).wrapping_mul(8));
+        while !data.is_empty() {
+            let space = 64 - self.buf_len;
+            let take = space.min(data.len());
+            self.buffer[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buffer);
+                self.buf_len = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> String {
+        let bit_len = self.bit_len;
+        self.buffer[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buffer[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress(&mut self.state, &self.buffer);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buffer[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.buffer);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08X}"));
+        }
+        out
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// 64KB 分块流式计算文件 SHA-256（避免 120MB 更新包占用 ~240MB 峰值内存）
+pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| format!("打开更新包校验哈希失败：{e}"))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取更新包校验哈希失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// 从 `SHA256SUMS.txt` 文本中解析目标资产对应的 64 位 SHA-256 哈希
+pub fn parse_expected_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim();
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(file) = parts.next() else { continue };
+        let clean_file = file.trim_start_matches('*');
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && clean_file.eq_ignore_ascii_case(target)
+        {
+            return Some(hash.to_ascii_uppercase());
+        }
+    }
+    None
+}
+
+/// 从 Release 资产下载 URL 推导同目录下的 `SHA256SUMS.txt` URL
+fn derive_sha256sums_url(asset_url: &reqwest::Url) -> Option<String> {
+    let path = asset_url.path();
+    let idx = path.rfind('/')?;
+    let parent = &path[..=idx];
+    let mut url = asset_url.clone();
+    url.set_path(&format!("{parent}SHA256SUMS.txt"));
+    url.set_query(None);
+    url.set_fragment(None);
+    validate_release_asset_url(url.as_str())
+        .ok()
+        .map(|u| u.to_string())
+}
+
+struct TempUpdateDirGuard {
+    path: PathBuf,
+    persisted: bool,
+}
+
+impl TempUpdateDirGuard {
+    fn persist(&mut self) {
+        self.persisted = true;
+    }
+}
+
+impl Drop for TempUpdateDirGuard {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 fn build_apply_update_script(
     pid: u32,
     is_zip: bool,
@@ -628,22 +829,39 @@ fn build_apply_update_script(
 Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath $extractDir -Force
 $newExe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'bilipure-pc.exe' | Select-Object -First 1
 if (-not $newExe) {{ throw '更新包内未找到 bilipure-pc.exe' }}
+$exeBak = '{current_exe_ps}.bak'
+$loaderDst = Join-Path '{target_dir_ps}' 'WebView2Loader.dll'
+$loaderBak = "$loaderDst.bak"
+if (Test-Path -LiteralPath '{current_exe_ps}') {{
+  Copy-Item -LiteralPath '{current_exe_ps}' -Destination $exeBak -Force
+  $script:backedUpExe = $true
+}}
+if (Test-Path -LiteralPath $loaderDst) {{
+  Copy-Item -LiteralPath $loaderDst -Destination $loaderBak -Force
+  $script:backedUpLoader = $true
+}}
 Copy-FileWithRetry -src $newExe.FullName -dst '{current_exe_ps}' -label 'bilipure-pc.exe'
 $newLoader = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'WebView2Loader.dll' | Select-Object -First 1
 if ($newLoader) {{
-  $loaderDst = Join-Path '{target_dir_ps}' 'WebView2Loader.dll'
   Copy-FileWithRetry -src $newLoader.FullName -dst $loaderDst -label 'WebView2Loader.dll'
 }}"#
         )
     } else {
         format!(
-            r#"Copy-FileWithRetry -src '{archive_ps}' -dst '{current_exe_ps}' -label 'bilipure-pc.exe'"#
+            r#"$exeBak = '{current_exe_ps}.bak'
+if (Test-Path -LiteralPath '{current_exe_ps}') {{
+  Copy-Item -LiteralPath '{current_exe_ps}' -Destination $exeBak -Force
+  $script:backedUpExe = $true
+}}
+Copy-FileWithRetry -src '{archive_ps}' -dst '{current_exe_ps}' -label 'bilipure-pc.exe'"#
         )
     };
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $logPath = Join-Path $env:TEMP 'bilipure-update.log'
+$script:backedUpExe = $false
+$script:backedUpLoader = $false
 function Write-UpdateLog([string]$msg) {{
   $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
   Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
@@ -681,13 +899,37 @@ if (-not $oldExited) {{
 }}
 Start-Sleep -Milliseconds 300
 try {{
-  Write-UpdateLog '开始解压/复制新版本文件'
+  Write-UpdateLog '开始解压/备份/复制新版本文件'
 {extract_block}
   Write-UpdateLog '文件复制成功，准备重启主程序'
   Start-Process -FilePath '{current_exe_ps}' -WorkingDirectory '{target_dir_ps}'
   Write-UpdateLog '已拉起新版本主程序'
+  Remove-Item -LiteralPath '{current_exe_ps}.bak' -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path '{target_dir_ps}' 'WebView2Loader.dll.bak') -Force -ErrorAction SilentlyContinue
 }} catch {{
-  Write-UpdateLog ("更新替换异常: " + $_.Exception.Message)
+  Write-UpdateLog ("更新替换异常，开始回滚 .bak 备份: " + $_.Exception.Message)
+  if ($script:backedUpExe -and (Test-Path -LiteralPath '{current_exe_ps}.bak')) {{
+    try {{
+      Copy-Item -LiteralPath '{current_exe_ps}.bak' -Destination '{current_exe_ps}' -Force
+      Remove-Item -LiteralPath '{current_exe_ps}.bak' -Force -ErrorAction SilentlyContinue
+      Write-UpdateLog '已回滚 bilipure-pc.exe'
+    }} catch {{
+      Write-UpdateLog ("回滚 bilipure-pc.exe 失败: " + $_.Exception.Message)
+    }}
+  }}
+  $loaderDstRollback = Join-Path '{target_dir_ps}' 'WebView2Loader.dll'
+  if ($script:backedUpLoader -and (Test-Path -LiteralPath "$loaderDstRollback.bak")) {{
+    try {{
+      Copy-Item -LiteralPath "$loaderDstRollback.bak" -Destination $loaderDstRollback -Force
+      Remove-Item -LiteralPath "$loaderDstRollback.bak" -Force -ErrorAction SilentlyContinue
+      Write-UpdateLog '已回滚 WebView2Loader.dll'
+    }} catch {{
+      Write-UpdateLog ("回滚 WebView2Loader.dll 失败: " + $_.Exception.Message)
+    }}
+  }}
+  if (($oldExited -or $script:backedUpExe) -and -not (Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath '{current_exe_ps}')) {{
+    Start-Process -FilePath '{current_exe_ps}' -WorkingDirectory '{target_dir_ps}' -ErrorAction SilentlyContinue
+  }}
   throw
 }} finally {{
   Start-Sleep -Seconds 2
@@ -715,19 +957,20 @@ pub async fn download_and_apply_update(
 
     emit_progress(&app, "downloading", 0, 0, "正在连接 GitHub 下载更新包...");
 
-    let resp = match client.get(validated_url.clone()).send().await {
-        Ok(r) => r,
+    let (resp, mut active_client, mut used_direct) = match client.get(validated_url.clone()).send().await {
+        Ok(r) => (r, client.clone(), false),
         Err(e) if is_connect_or_timeout_error(&e) => {
             let direct_client = build_direct_http_client(
                 env!("CARGO_PKG_VERSION"),
                 180,
                 Some(build_update_redirect_policy()),
             )?;
-            direct_client
-                .get(validated_url)
+            let r = direct_client
+                .get(validated_url.clone())
                 .send()
                 .await
-                .map_err(|e2| format!("下载更新包失败：{e}；直连重试失败：{e2}"))?
+                .map_err(|e2| format!("下载更新包失败：{e}；直连重试失败：{e2}"))?;
+            (r, direct_client, true)
         }
         Err(e) => return Err(format!("下载更新包失败：{e}")),
     };
@@ -745,8 +988,16 @@ pub async fn download_and_apply_update(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let temp_dir = std::env::temp_dir().join(format!("bilipure-update-{ts}"));
+    let nonce: u32 = rand::random();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "bilipure-update-{ts}-{}-{nonce:08x}",
+        std::process::id()
+    ));
     fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时更新目录失败：{e}"))?;
+    let mut temp_guard = TempUpdateDirGuard {
+        path: temp_dir.clone(),
+        persisted: false,
+    };
     let archive_path = temp_dir.join(&safe_name);
 
     let mut file = File::create(&archive_path).map_err(|e| format!("创建更新文件失败：{e}"))?;
@@ -758,7 +1009,6 @@ pub async fn download_and_apply_update(
         let chunk = chunk_res.map_err(|e| format!("下载中断：{e}"))?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_DOWNLOAD_BYTES {
-            let _ = fs::remove_dir_all(&temp_dir);
             return Err("下载数据超过安全上限（120 MB），已中止".to_string());
         }
         file.write_all(&chunk)
@@ -778,9 +1028,57 @@ pub async fn download_and_apply_update(
     drop(file);
 
     emit_progress(&app, "verifying", downloaded, total_bytes.max(downloaded), "正在校验更新包完整性...");
-    if let Err(err) = verify_magic_bytes(&archive_path, is_zip) {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(err);
+    verify_magic_bytes(&archive_path, is_zip)?;
+
+    // 若同版本 Release 提供 SHA256SUMS.txt，严格 fail-closed 校验；仅对历史无该文件的 404 兼容放行
+    if let Some(sums_url) = derive_sha256sums_url(&validated_url) {
+        let sums_resp = match active_client.get(&sums_url).send().await {
+            Ok(r) => r,
+            Err(e) if is_connect_or_timeout_error(&e) && !used_direct => {
+                let direct_client = build_direct_http_client(
+                    env!("CARGO_PKG_VERSION"),
+                    180,
+                    Some(build_update_redirect_policy()),
+                )?;
+                used_direct = true;
+                let r = direct_client
+                    .get(&sums_url)
+                    .send()
+                    .await
+                    .map_err(|e2| {
+                        format!("下载 SHA256SUMS.txt 失败：{e}；直连重试失败：{e2}，已中止更新")
+                    })?;
+                active_client = direct_client;
+                r
+            }
+            Err(e) => return Err(format!("下载 SHA256SUMS.txt 失败，已中止更新：{e}")),
+        };
+        let _ = (&active_client, used_direct);
+        if sums_resp.status() != reqwest::StatusCode::NOT_FOUND {
+            if !sums_resp.status().is_success() {
+                return Err(format!(
+                    "拉取 SHA256SUMS.txt 返回异常 HTTP {}，已中止更新",
+                    sums_resp.status()
+                ));
+            }
+            let sums_text = sums_resp
+                .text()
+                .await
+                .map_err(|e| format!("读取 SHA256SUMS.txt 内容失败，已中止更新：{e}"))?;
+            let expected_hash = parse_expected_sha256_for_asset(&sums_text, &safe_name)
+                .ok_or_else(|| {
+                    format!("SHA256SUMS.txt 中缺少 {safe_name} 的校验条目，已中止更新")
+                })?;
+            let hash_path = archive_path.clone();
+            let actual_hash = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
+                .await
+                .map_err(|e| format!("校验更新包哈希线程异常：{e}"))??;
+            if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
+                return Err(format!(
+                    "更新包 SHA-256 校验失败（期望 {expected_hash}，实际 {actual_hash}），已中止更新"
+                ));
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -826,12 +1124,14 @@ pub async fn download_and_apply_update(
             .spawn()
             .map_err(|e| format!("启动更新替换脚本失败：{e}"))?;
 
+        // 仅在 PowerShell 脚本成功启动后交由脚本负责清理临时目录
+        temp_guard.persist();
         Ok("applying".to_string())
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = fs::remove_dir_all(&temp_dir);
+        let _ = &mut temp_guard;
         Err("一键热更新目前仅支持 Windows 桌面端，请点击浏览器下载手动更新".to_string())
     }
 }
@@ -995,5 +1295,57 @@ mod tests {
             pick_best_asset(&assets_plain_exe).map(|a| a.name.as_str()),
             Some("bilipure-pc.exe")
         );
+    }
+
+    #[test]
+    fn test_sha256_standard_vectors_and_sums_parser() {
+        assert_eq!(
+            sha256_hex(b""),
+            "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
+        let sums = "# comment\nBA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  BiliPure-PC-v0.5.0-win64-portable.zip\n";
+        assert_eq!(
+            parse_expected_sha256_for_asset(sums, "BiliPure-PC-v0.5.0-win64-portable.zip"),
+            Some("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD".to_string())
+        );
+        assert_eq!(
+            parse_expected_sha256_for_asset(sums, "other.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_update_script_contains_backup_and_rollback() {
+        let script = build_apply_update_script(
+            1234,
+            true,
+            std::path::Path::new(r"C:\Temp\pkg.zip"),
+            std::path::Path::new(r"C:\Temp\upd"),
+            std::path::Path::new(r"C:\App"),
+            std::path::Path::new(r"C:\App\bilipure-pc.exe"),
+        );
+        assert!(script.contains(".bak"));
+        assert!(script.contains("backedUpExe"));
+        assert!(script.contains("backedUpLoader"));
+        assert!(script.contains("回滚 bilipure-pc.exe"));
+        assert!(script.contains("回滚 WebView2Loader.dll"));
+        assert!(script.contains("Get-Process -Id 1234"));
+    }
+
+    #[test]
+    fn test_sha256_file_matches_hex_for_multi_chunk_payload() {
+        let dir = std::env::temp_dir().join(format!("bilipure_sha256_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        // > 64KB 验证流式分块边界与整包内存哈希完全一致
+        let payload = vec![0x3Cu8; 131_072 + 73];
+        fs::write(&file_path, &payload).unwrap();
+        assert_eq!(sha256_file(&file_path).unwrap(), sha256_hex(&payload));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

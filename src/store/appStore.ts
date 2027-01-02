@@ -258,6 +258,8 @@ export const useAppStore = create<AppState>((set, get) => {
         downloadListenerBound = true;
         void listen<DownloadTaskRecord>("download-progress", (event) => {
           get().upsertDownloadTaskLocal(event.payload);
+        }).catch(() => {
+          downloadListenerBound = false;
         });
       }
     },
@@ -485,9 +487,12 @@ export const useAppStore = create<AppState>((set, get) => {
           },
         ],
       }));
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
       }, action ? 5200 : 2600);
+      if (typeof (timer as any).unref === "function") {
+        (timer as any).unref();
+      }
     },
   };
 });

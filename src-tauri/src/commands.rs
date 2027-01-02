@@ -723,10 +723,16 @@ pub async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStatsDto
 
 #[tauri::command]
 pub async fn clear_backend_cache(state: State<'_, AppState>) -> Result<CacheStatsDto, AppError> {
-    ai_sponsor::clear_ai_sponsor_cache(&state.storage.app_data_dir);
-    ai_companion::clear_ai_companion_cache(&state.storage.app_data_dir);
-    subtitle_translator::clear_subtitle_cache(&state.storage.app_data_dir);
-    whisper_asr::clear_whisper_cache(&state.storage.app_data_dir);
+    // 先取消全部后台翻译任务，防止删完缓存后被旧批次重新写回
+    subtitle_translator::cancel_all_translations().await;
+    let dir = state.storage.app_data_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        ai_sponsor::clear_ai_sponsor_cache(&dir);
+        ai_companion::clear_ai_companion_cache(&dir);
+        subtitle_translator::clear_subtitle_cache(&dir);
+        whisper_asr::clear_whisper_cache(&dir);
+    })
+    .await;
     let rl = state.client.rate_limiter.status_snapshot().await;
     Ok(state.client.cache.clear_all(rl).await)
 }
@@ -901,7 +907,9 @@ pub async fn fetch_subtitle_json(
 
 #[tauri::command]
 pub async fn export_ai_feed_pack(req: AiFeedExportRequest) -> Result<AiFeedExportResult, String> {
-    ai_bridge::export_ai_feed_pack(req)
+    tokio::task::spawn_blocking(move || ai_bridge::export_ai_feed_pack(req))
+        .await
+        .map_err(|e| format!("导出 AI 投喂包线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1145,11 +1153,17 @@ pub async fn open_release_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn exit_app_for_update(app: AppHandle, state: State<'_, AppState>) {
+pub async fn exit_app_for_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.global_hotkeys.clear();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        subtitle_translator::cancel_all_translations(),
+    )
+    .await;
     let lm = Arc::clone(&state.live_danmaku);
-    tauri::async_runtime::block_on(lm.stop_all());
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), lm.stop_all()).await;
     app.exit(0);
+    Ok(())
 }
 
 // ==================== 纯净直播间（关注列表 / 房间信息 / HLS 播放 / 纯净弹幕 WS） ====================

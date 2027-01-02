@@ -134,6 +134,7 @@ mod win_dpapi {
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> u32;
     }
 
     pub fn encrypt(plain: &[u8]) -> Result<Vec<u8>, String> {
@@ -162,7 +163,8 @@ mod win_dpapi {
             )
         };
         if ok == 0 || out_blob.pb_data.is_null() {
-            return Err("Windows DPAPI 加密失败".to_string());
+            let code = unsafe { GetLastError() };
+            return Err(format!("Windows DPAPI 加密失败 (code={code})"));
         }
         let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
         let result = slice.to_vec();
@@ -198,7 +200,8 @@ mod win_dpapi {
             )
         };
         if ok == 0 || out_blob.pb_data.is_null() {
-            return Err("Windows DPAPI 解密失败".to_string());
+            let code = unsafe { GetLastError() };
+            return Err(format!("Windows DPAPI 解密失败 (code={code})"));
         }
         let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
         let result = slice.to_vec();
@@ -248,8 +251,13 @@ pub fn unprotect_secret(stored: &str) -> Result<(String, bool), String> {
         if cipher.is_empty() {
             return Err("DPAPI 密文为空".to_string());
         }
-        let plain_bytes = win_dpapi::decrypt(&cipher)?;
-        let plain = String::from_utf8(plain_bytes).map_err(|_| "DPAPI 解密结果非合法 UTF-8".to_string())?;
+        let mut plain_bytes = win_dpapi::decrypt(&cipher)?;
+        let plain = String::from_utf8(plain_bytes.clone()).map_err(|_| {
+            plain_bytes.fill(0);
+            "DPAPI 解密结果非合法 UTF-8".to_string()
+        })?;
+        // 尽量清除临时缓冲中的明文凭据残影
+        plain_bytes.fill(0);
         Ok((plain, false))
     }
     #[cfg(not(target_os = "windows"))]

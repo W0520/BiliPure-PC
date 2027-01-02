@@ -147,7 +147,11 @@ export const useTabStore = create<TabStoreState>((set, get) => ({
             curr.epId === normalized.epId &&
             curr.liveRoomId === normalized.liveRoomId &&
             curr.localTaskId === normalized.localTaskId &&
-            curr.playbackQueueId === normalized.playbackQueueId
+            curr.playbackQueueId === normalized.playbackQueueId &&
+            curr.initialTime === normalized.initialTime &&
+            curr.fromWatchLater === normalized.fromWatchLater &&
+            curr.watchLaterQueueId === normalized.watchLaterQueueId &&
+            curr.localAudioOnly === normalized.localAudioOnly
           ) {
             return { ...tab, refreshKey: tab.refreshKey + 1 };
           }

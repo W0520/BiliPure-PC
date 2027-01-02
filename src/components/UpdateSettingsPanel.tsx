@@ -20,9 +20,10 @@ import {
 } from "../services/api";
 import { useAppStore } from "../store/appStore";
 import { useLocalStore } from "../store/localStore";
+import { APP_REPO_SLUG, GITHUB_RELEASES_URL } from "../config/appIdentity";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
 
-const RELEASES_PAGE_URL = "https://github.com/W0520/BiliPure-PC/releases";
+const RELEASES_PAGE_URL = GITHUB_RELEASES_URL;
 
 function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "未知大小";
@@ -148,7 +149,7 @@ export const UpdateSettingsPanel: React.FC = () => {
                 </span>
               </div>
               <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center flex-wrap gap-x-3 gap-y-1">
-                <span>发布渠道：GitHub Releases（W0520/BiliPure-PC）</span>
+                <span>发布渠道：GitHub Releases（{APP_REPO_SLUG}）</span>
                 {buildTime && <span>构建时间：{buildTime}</span>}
                 {lastCheckedAt && <span>上次检查：{lastCheckedAt}</span>}
               </div>

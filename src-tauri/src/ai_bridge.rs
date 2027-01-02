@@ -678,16 +678,18 @@ pub fn export_ai_feed_pack(req: AiFeedExportRequest) -> Result<AiFeedExportResul
         "url": format!("https://www.bilibili.com/video/{}", req.bvid),
     });
     if let Ok(json_str) = serde_json::to_string_pretty(&context_json) {
-        let _ = fs::write(folder_path.join("context.json"), json_str.as_bytes());
+        fs::write(folder_path.join("context.json"), json_str.as_bytes())
+            .map_err(|e| format!("写入 context.json 失败: {e}"))?;
     }
 
     let (template_rel_path, template_content) =
         build_client_instruction_template(effective_client, &display_name, &req, has_frame);
     let template_path = folder_path.join(template_rel_path);
     if let Some(parent) = template_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| format!("创建模板目录失败: {e}"))?;
     }
-    let _ = fs::write(&template_path, template_content.as_bytes());
+    fs::write(&template_path, template_content.as_bytes())
+        .map_err(|e| format!("写入客户端指令模板失败: {e}"))?;
 
     let frame_png_path = if has_frame {
         let p = folder_path.join("frame.png");

@@ -142,7 +142,7 @@ export const BiliImage: React.FC<BiliImageProps> = ({
       settledRef.current = true;
       onFinalLoad?.();
     }
-  }, [src, effectiveProxy?.baseUrl, candidates.length]);
+  }, [src, effectiveProxy?.baseUrl, effectiveProxy?.token, candidates.length]);
 
   const placeholder = FALLBACK_SVGS[fallbackType] || FALLBACK_SVGS.cover;
   const currentSrc = attemptIdx < candidates.length ? candidates[attemptIdx] : placeholder;

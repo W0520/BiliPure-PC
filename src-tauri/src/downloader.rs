@@ -6,12 +6,13 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 #[cfg(target_os = "windows")]
@@ -164,20 +165,66 @@ pub fn resolve_safe_download_dir(downloads_root: &Path, output_dir: &str) -> Res
     Ok(canon_target)
 }
 
+struct RunningTaskEntry {
+    generation: u64,
+    cancel_tx: watch::Sender<bool>,
+    deleted: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
+}
+
 pub struct DownloadManager {
     storage: Arc<AppStorage>,
     proxy: ProxyServerInfo,
-    cancel_tokens: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    running_tasks: Arc<Mutex<HashMap<String, RunningTaskEntry>>>,
+    /// 串行化单任务 start 临界区，防止同 task_id 极速连点并发覆盖取消句柄
+    start_lock: Arc<Mutex<()>>,
+    gen_seq: AtomicU64,
     concurrency_limit: Arc<Semaphore>,
+    /// 专用长流式下载客户端（仅限 connect/read 超时，无总超时）
+    stream_http: reqwest::Client,
+    /// 专用直连回退客户端（.no_proxy()，同样仅限 connect/read 超时）
+    direct_http: reqwest::Client,
 }
 
 impl DownloadManager {
     pub fn new(storage: Arc<AppStorage>, proxy: ProxyServerInfo) -> Self {
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(6)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let direct_http = build_direct_download_client().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             storage,
             proxy,
-            cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            running_tasks: Arc::new(Mutex::new(HashMap::new())),
+            start_lock: Arc::new(Mutex::new(())),
+            gen_seq: AtomicU64::new(1),
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+            stream_http,
+            direct_http,
+        }
+    }
+
+    async fn cancel_and_wait_task(&self, task_id: &str, mark_deleted: bool) {
+        let waiter = {
+            let guard = self.running_tasks.lock().await;
+            guard.get(task_id).map(|entry| {
+                if mark_deleted {
+                    entry.deleted.store(true, Ordering::SeqCst);
+                }
+                let _ = entry.cancel_tx.send(true);
+                (Arc::clone(&entry.finished), Arc::clone(&entry.done_notify))
+            })
+        };
+        if let Some((finished, notify)) = waiter {
+            // 先注册 notified() 再复查 finished 原子标志，彻底消除 missed-wakeup 白等 5s 窗口
+            let notified = notify.notified();
+            if !finished.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            }
         }
     }
 
@@ -250,23 +297,65 @@ impl DownloadManager {
             audio_only,
         };
 
+        // 串行化「取消并等待旧同 ID 任务 -> upsert 记录 -> 插入 running_tasks」临界区
+        let _start_guard = self.start_lock.lock().await;
+        // 若同 task_id 仍有旧任务在运行，先发出取消信号并等待其释放文件句柄，避免并发写坏同一文件
+        self.cancel_and_wait_task(&task_id, false).await;
+
         self.storage.upsert_download_task(initial_record.clone()).await?;
         let _ = app.emit("download-progress", initial_record.clone());
 
+        let generation = self.gen_seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(false);
-        self.cancel_tokens.lock().await.insert(task_id.clone(), tx);
+        let deleted = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
+        self.running_tasks.lock().await.insert(
+            task_id.clone(),
+            RunningTaskEntry {
+                generation,
+                cancel_tx: tx,
+                deleted: Arc::clone(&deleted),
+                finished: Arc::clone(&finished),
+                done_notify: Arc::clone(&done_notify),
+            },
+        );
 
         let storage = Arc::clone(&self.storage);
         let proxy = self.proxy.clone();
-        let tokens_map = Arc::clone(&self.cancel_tokens);
+        let tasks_map = Arc::clone(&self.running_tasks);
         let sem = Arc::clone(&self.concurrency_limit);
+        let stream_http = self.stream_http.clone();
+        let direct_http = self.direct_http.clone();
         let mut record = initial_record.clone();
 
         tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
+            // 排队等待信号量期间若已取消或删除，立即退出不再发起任何网络请求
+            if deleted.load(Ordering::SeqCst) || *rx.borrow() {
+                let mut guard = tasks_map.lock().await;
+                if guard
+                    .get(&record.id)
+                    .is_some_and(|e| e.generation == generation)
+                {
+                    guard.remove(&record.id);
+                }
+                finished.store(true, Ordering::SeqCst);
+                done_notify.notify_waiters();
+                if !deleted.load(Ordering::SeqCst) {
+                    record.status = "paused".to_string();
+                    record.speed_bytes_per_sec = 0;
+                    let _ = storage.upsert_download_task(record.clone()).await;
+                    let _ = app.emit("download-progress", record);
+                }
+                return;
+            }
+
             let result = execute_download(
                 &app,
                 &client,
+                &stream_http,
+                &direct_http,
                 &storage,
                 &proxy,
                 &mut record,
@@ -276,7 +365,23 @@ impl DownloadManager {
             )
             .await;
 
-            tokens_map.lock().await.remove(&record.id);
+            let is_deleted = deleted.load(Ordering::SeqCst);
+            {
+                let mut guard = tasks_map.lock().await;
+                if guard
+                    .get(&record.id)
+                    .is_some_and(|e| e.generation == generation)
+                {
+                    guard.remove(&record.id);
+                }
+            }
+
+            // 任务已被删除时严禁回写记录或广播事件，杜绝“诈尸”复活
+            if is_deleted {
+                finished.store(true, Ordering::SeqCst);
+                done_notify.notify_waiters();
+                return;
+            }
 
             match result {
                 Ok(paused) => {
@@ -304,14 +409,16 @@ impl DownloadManager {
 
             let _ = storage.upsert_download_task(record.clone()).await;
             let _ = app.emit("download-progress", record);
+            finished.store(true, Ordering::SeqCst);
+            done_notify.notify_waiters();
         });
 
         Ok(initial_record)
     }
 
     pub async fn pause_task(&self, app: AppHandle, task_id: &str) -> Result<(), String> {
-        if let Some(tx) = self.cancel_tokens.lock().await.get(task_id) {
-            let _ = tx.send(true);
+        if let Some(entry) = self.running_tasks.lock().await.get(task_id) {
+            let _ = entry.cancel_tx.send(true);
         }
         let mut tasks = self.storage.get_download_tasks().await;
         if let Some(t) = tasks.iter_mut().find(|x| x.id == task_id) {
@@ -359,9 +466,8 @@ impl DownloadManager {
     }
 
     pub async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), String> {
-        if let Some(tx) = self.cancel_tokens.lock().await.get(task_id) {
-            let _ = tx.send(true);
-        }
+        self.cancel_and_wait_task(task_id, true).await;
+        self.proxy.unregister_local_file(task_id).await;
         if let Some(removed) = self.storage.remove_download_task(task_id).await? {
             if delete_files && !removed.output_dir.is_empty() {
                 let root = self.storage.downloads_root();
@@ -399,8 +505,8 @@ impl DownloadManager {
         let mut paused_count = 0usize;
         for mut task in tasks {
             if task.status == "downloading" || task.status == "queued" {
-                if let Some(tx) = self.cancel_tokens.lock().await.get(&task.id) {
-                    let _ = tx.send(true);
+                if let Some(entry) = self.running_tasks.lock().await.get(&task.id) {
+                    let _ = entry.cancel_tx.send(true);
                 }
                 task.status = "paused".to_string();
                 task.speed_bytes_per_sec = 0;
@@ -442,6 +548,7 @@ impl DownloadManager {
                     let _ = fs::remove_dir_all(&canon_target).await;
                 }
             }
+            self.proxy.unregister_local_file(&task.id).await;
             ids_to_remove.push(task.id);
         }
         self.storage.remove_download_tasks_by_ids(&ids_to_remove).await
@@ -578,9 +685,20 @@ async fn send_download_request(
     req.send().await
 }
 
+/// 从 HTTP Content-Range 响应头解析总字节数（支持 `bytes a-b/total` 和 `bytes */total`）
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let slash = header_val.rfind('/')?;
+    let total_str = header_val[slash + 1..].trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
+}
+
 async fn download_to_file(
     app: &AppHandle,
-    client: &BiliClient,
+    stream_http: &reqwest::Client,
+    direct_http: &reqwest::Client,
     storage: &AppStorage,
     record: &mut DownloadTaskRecord,
     url: &str,
@@ -589,33 +707,59 @@ async fn download_to_file(
     progress_offset: f64,
     progress_weight: f64,
 ) -> Result<bool, String> {
-    let existing_len = fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
-    let resp = match send_download_request(&client.http, url, existing_len).await {
+    let mut existing_len = fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
+    let mut resp = match send_download_request(stream_http, url, existing_len).await {
         Ok(r) => r,
-        Err(e) if e.is_connect() || e.is_timeout() => {
-            let direct_http = build_direct_download_client()?;
-            send_download_request(&direct_http, url, existing_len)
-                .await
-                .map_err(|e2| format!("下载请求失败: {e}；直连重试失败: {e2}"))?
-        }
+        Err(e) if e.is_connect() || e.is_timeout() => send_download_request(direct_http, url, existing_len)
+            .await
+            .map_err(|e2| format!("下载请求失败: {e}；直连重试失败: {e2}"))?,
         Err(e) => return Err(format!("下载请求失败: {e}")),
     };
 
-    let status = resp.status();
+    let mut status = resp.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return Ok(false);
+        let remote_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        if let Some(total) = remote_total {
+            if total > 0 && total == existing_len {
+                record.total_bytes = total;
+                record.downloaded_bytes = total;
+                return Ok(false);
+            }
+        }
+        // 本地断点长度与远端不一致或损坏，清零重下一次
+        existing_len = 0;
+        let _ = fs::remove_file(dest).await;
+        resp = match send_download_request(stream_http, url, 0).await {
+            Ok(r) => r,
+            Err(e) if e.is_connect() || e.is_timeout() => send_download_request(direct_http, url, 0)
+                .await
+                .map_err(|e2| format!("重下请求失败: {e}；直连重试失败: {e2}"))?,
+            Err(e) => return Err(format!("重下请求失败: {e}")),
+        };
+        status = resp.status();
     }
     if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(format!("下载流返回状态异常: {status}"));
     }
 
     let append_mode = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+    let range_total = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total);
     let content_len = resp.content_length().unwrap_or(0);
-    let total_file_bytes = if append_mode {
-        existing_len + content_len
-    } else {
-        content_len
-    };
+    let total_file_bytes = range_total.unwrap_or_else(|| {
+        if append_mode {
+            existing_len + content_len
+        } else {
+            content_len
+        }
+    });
     record.total_bytes = total_file_bytes;
 
     let mut file = if append_mode {
@@ -744,45 +888,49 @@ fn generate_ass_from_danmaku(items: &[DanmakuItem], title: &str) -> String {
 async fn execute_download(
     app: &AppHandle,
     client: &BiliClient,
+    stream_http: &reqwest::Client,
+    direct_http: &reqwest::Client,
     storage: &AppStorage,
     _proxy: &ProxyServerInfo,
     record: &mut DownloadTaskRecord,
     qn: i64,
     output_dir: &Path,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<bool, String> {
     // 1. 同步下载封面与弹幕（XML + ASS）
     if !record.cover_url.is_empty() {
         let cover_url = crate::bili_client::upgrade_url_str_to_https(&record.cover_url);
         let cover_dest = output_dir.join("cover.jpg");
-        if let Ok(resp) = client
-            .http
+        if let Ok(resp) = stream_http
             .get(&cover_url)
             .header(reqwest::header::REFERER, "https://www.bilibili.com/")
             .header(reqwest::header::USER_AGENT, DEFAULT_USER_AGENT)
             .send()
             .await
         {
-            if let Ok(bytes) = resp.bytes().await {
-                let _ = fs::write(&cover_dest, &bytes).await;
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let _ = fs::write(&cover_dest, &bytes).await;
+                }
             }
         }
     }
 
-    if let Ok(xml_resp) = client
-        .http
+    if let Ok(xml_resp) = stream_http
         .get(format!("https://comment.bilibili.com/{}.xml", record.cid))
         .header(reqwest::header::REFERER, "https://www.bilibili.com/")
         .header(reqwest::header::USER_AGENT, DEFAULT_USER_AGENT)
         .send()
         .await
     {
-        if let Ok(xml_bytes) = xml_resp.bytes().await {
-            let xml_path = output_dir.join("danmaku.xml");
-            let _ = fs::write(&xml_path, &xml_bytes).await;
-            if let Ok(dms) = danmaku::decode_dm_xml(&xml_bytes) {
-                let ass_text = generate_ass_from_danmaku(&dms, &record.title);
-                let _ = fs::write(output_dir.join("danmaku.ass"), ass_text.as_bytes()).await;
+        if xml_resp.status().is_success() {
+            if let Ok(xml_bytes) = xml_resp.bytes().await {
+                let xml_path = output_dir.join("danmaku.xml");
+                let _ = fs::write(&xml_path, &xml_bytes).await;
+                if let Ok(dms) = danmaku::decode_dm_xml(&xml_bytes) {
+                    let ass_text = generate_ass_from_danmaku(&dms, &record.title);
+                    let _ = fs::write(output_dir.join("danmaku.ass"), ass_text.as_bytes()).await;
+                }
             }
         }
     }
@@ -798,7 +946,8 @@ async fn execute_download(
         let out_m4a = output_dir.join("audio.m4a");
         return download_to_file(
             app,
-            client,
+            stream_http,
+            direct_http,
             storage,
             record,
             &upgraded_audio_url,
@@ -839,10 +988,10 @@ async fn execute_download(
         let v_part = output_dir.join("video_part.m4s");
         let a_part = output_dir.join("audio_part.m4s");
 
-        if download_to_file(app, client, storage, record, &v_url, &v_part, cancel_rx.clone(), 0.0, 80.0).await? {
+        if download_to_file(app, stream_http, direct_http, storage, record, &v_url, &v_part, cancel_rx.clone(), 0.0, 80.0).await? {
             return Ok(true);
         }
-        if download_to_file(app, client, storage, record, &a_url, &a_part, cancel_rx.clone(), 80.0, 15.0).await? {
+        if download_to_file(app, stream_http, direct_http, storage, record, &a_url, &a_part, cancel_rx.clone(), 80.0, 15.0).await? {
             return Ok(true);
         }
 
@@ -852,21 +1001,47 @@ async fn execute_download(
         let _ = app.emit("download-progress", record.clone());
 
         let out_mp4 = output_dir.join("video.mp4");
-        let status = new_ffmpeg_command()
-            .args([
-                "-y",
-                "-i",
-                &v_part.to_string_lossy(),
-                "-i",
-                &a_part.to_string_lossy(),
-                "-c",
-                "copy",
-                &out_mp4.to_string_lossy(),
-            ])
-            .status()
+        let mut cmd = tokio::process::Command::new("ffmpeg");
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.args([
+            "-y",
+            "-i",
+            &v_part.to_string_lossy(),
+            "-i",
+            &a_part.to_string_lossy(),
+            "-c",
+            "copy",
+            &out_mp4.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("调用 ffmpeg 混流失败: {e}"))?;
 
+        let status = tokio::select! {
+            wait_res = child.wait() => {
+                wait_res.map_err(|e| format!("等待 ffmpeg 混流失败: {e}"))?
+            }
+            _ = cancel_rx.changed() => {
+                let _ = child.kill().await;
+                let _ = fs::remove_file(&out_mp4).await;
+                return Ok(true);
+            }
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                let _ = child.kill().await;
+                let _ = fs::remove_file(&out_mp4).await;
+                return Err("ffmpeg 混流超时（超过 300 秒）".to_string());
+            }
+        };
+
         if !status.success() {
+            let _ = fs::remove_file(&out_mp4).await;
             return Err("ffmpeg 混流失败".to_string());
         }
         let _ = fs::remove_file(&v_part).await;
@@ -895,7 +1070,7 @@ async fn execute_download(
 
     let out_mp4 = output_dir.join("video.mp4");
     let upgraded_url = crate::bili_client::upgrade_url_str_to_https(&url);
-    download_to_file(app, client, storage, record, &upgraded_url, &out_mp4, cancel_rx, 0.0, 99.0).await
+    download_to_file(app, stream_http, direct_http, storage, record, &upgraded_url, &out_mp4, cancel_rx, 0.0, 99.0).await
 }
 
 #[cfg(test)]
@@ -1128,5 +1303,13 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_content_range_total() {
+        assert_eq!(parse_content_range_total("bytes 0-99/1024"), Some(1024));
+        assert_eq!(parse_content_range_total("bytes */4096"), Some(4096));
+        assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
     }
 }

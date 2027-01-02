@@ -91,8 +91,20 @@ mod platform {
                 return None;
             }
 
-            let wake_evt = CreateEventW(ptr::null_mut(), 0, 0, wake_w.as_ptr());
-            let stop_evt = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            let mut wake_evt = CreateEventW(ptr::null_mut(), 0, 0, wake_w.as_ptr());
+            let mut stop_evt = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            if wake_evt.is_null() || stop_evt.is_null() {
+                if !wake_evt.is_null() {
+                    let _ = CloseHandle(wake_evt);
+                }
+                if !stop_evt.is_null() {
+                    let _ = CloseHandle(stop_evt);
+                }
+                // 关闭后必须清零，严禁把无效非零句柄存入 SingleInstanceGuard 导致 Drop double-close
+                wake_evt = ptr::null_mut();
+                stop_evt = ptr::null_mut();
+                eprintln!("[single_instance] CreateEventW 失败，单实例唤醒监听已降级禁用");
+            }
             Some(SingleInstanceGuard {
                 mutex_handle: mutex as usize,
                 wake_event: wake_evt as usize,

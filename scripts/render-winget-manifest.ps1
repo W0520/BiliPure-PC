@@ -51,6 +51,13 @@ if ([string]::IsNullOrWhiteSpace($SetupUrl)) {
     $resolvedSetupUrl = "https://github.com/W0520/BiliPure-PC/releases/download/v$cleanVersion/BiliPure-PC-v$cleanVersion-x64-setup.exe"
 } else {
     $resolvedSetupUrl = $SetupUrl.Trim()
+    $parsedSetupUri = $null
+    if (-not [System.Uri]::TryCreate($resolvedSetupUrl, [System.UriKind]::Absolute, [ref]$parsedSetupUri) -or
+        $parsedSetupUri.Scheme -ne "https" -or
+        $parsedSetupUri.Host -ne "github.com" -or
+        -not $parsedSetupUri.AbsolutePath.StartsWith("/W0520/BiliPure-PC/releases/download/")) {
+        throw "Invalid -SetupUrl '$SetupUrl'. Must be an HTTPS URL under https://github.com/W0520/BiliPure-PC/releases/download/."
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {

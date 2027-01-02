@@ -208,7 +208,8 @@ export function isCodecSupported(
     typeof MediaSource === "undefined" ||
     typeof MediaSource.isTypeSupported !== "function"
   ) {
-    return true;
+    // 与 probeEnvironmentCodecSupport 保持一致：无 MediaSource 时仅默认支持 avc
+    return resolved.toLowerCase().startsWith("avc1");
   }
   try {
     return MediaSource.isTypeSupported(`${mimeType}; codecs="${resolved}"`);

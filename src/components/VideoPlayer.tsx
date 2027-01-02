@@ -318,6 +318,8 @@ export const VideoPlayer: React.FC<Props> = ({
   const dashPlayerRef = useRef<dashjs.MediaPlayerClass | null>(null);
   const clickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handlePlaybackFailureRef = useRef<((info: PlaybackErrorInfo) => void) | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
 
@@ -701,9 +703,33 @@ export const VideoPlayer: React.FC<Props> = ({
     }
   }, [activePlayingTabId, tabId, playMode]);
 
-  // 标签页销毁或组件卸载时：立即停止播放、上报最终进度并释放播放权
+  // 标签页销毁或组件卸载时：立即停止播放、清理全部定时器、上报最终进度并释放播放权
   useEffect(() => {
     return () => {
+      if (clickTimerRef.current) {
+        window.clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+      if (skipVerifyTimerRef.current) {
+        window.clearTimeout(skipVerifyTimerRef.current);
+        skipVerifyTimerRef.current = null;
+      }
+      if (undoBannerTimerRef.current) {
+        window.clearTimeout(undoBannerTimerRef.current);
+        undoBannerTimerRef.current = null;
+      }
+      if (screenshotTimerRef.current) {
+        window.clearTimeout(screenshotTimerRef.current);
+        screenshotTimerRef.current = null;
+      }
+      if (wheelHudTimerRef.current) {
+        window.clearTimeout(wheelHudTimerRef.current);
+        wheelHudTimerRef.current = null;
+      }
+      if (suppressClickTimerRef.current) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
       const snap = latestProgressRef.current;
       if (!snap.isMock && snap.isLogin && snap.time > 1 && (snap.aid > 0 || (snap.pgcEpId && snap.pgcSeasonId))) {
         void apiReportPlayProgress(snap.aid, snap.cid, snap.time, snap.isMock, snap.pgcEpId, snap.pgcSeasonId);
@@ -953,19 +979,40 @@ export const VideoPlayer: React.FC<Props> = ({
     };
   }, [cid]);
 
-  // 按需加载主轨与副轨字幕 JSON（两轨独立异步加载；本地缓存/Whisper 轨道直接消费内联 cues）
+  const playerMountedRef = useRef(true);
   useEffect(() => {
+    playerMountedRef.current = true;
+    return () => {
+      playerMountedRef.current = false;
+    };
+  }, []);
+  const latestCidRef = useRef(cid);
+  latestCidRef.current = cid;
+  const loadedTrackCuesRef = useRef<Map<string, SubtitleCue[]>>(new Map());
+  const inFlightTrackKeysRef = useRef<Set<string>>(new Set());
+
+  // 切换分 P / 视频时重置已加载与在途轨道记录，防止旧视频同语言字幕串轨
+  useEffect(() => {
+    loadedTrackCuesRef.current.clear();
+    inFlightTrackKeysRef.current.clear();
+  }, [cid]);
+
+  // 按需加载主轨与副轨字幕 JSON（内联 cues 按引用变更同步更新；远端请求按 cid 隔离避免双轨切换丢轨）
+  useEffect(() => {
+    const reqCid = cid;
     const targets = [primaryTrack, secondaryTrack].filter(
       (t): t is SubtitleMeta => Boolean(t)
     );
     for (const track of targets) {
+      const key = `${reqCid}:${track.lan}`;
       if (track.cues && track.cues.length > 0) {
-        if (trackCuesMap[track.lan] !== track.cues) {
+        if (loadedTrackCuesRef.current.get(key) !== track.cues) {
+          loadedTrackCuesRef.current.set(key, track.cues);
           setTrackCuesMap((prev) => ({ ...prev, [track.lan]: track.cues! }));
         }
         continue;
       }
-      if (trackCuesMap[track.lan]) continue;
+      if (loadedTrackCuesRef.current.has(key) || inFlightTrackKeysRef.current.has(key)) continue;
       if (
         !track.subtitle_url ||
         track.subtitle_url.startsWith("whisper://") ||
@@ -973,20 +1020,28 @@ export const VideoPlayer: React.FC<Props> = ({
       ) {
         continue;
       }
+      inFlightTrackKeysRef.current.add(key);
       apiFetchSubtitleJson(track.subtitle_url, proxyInfo, isMock)
         .then((cues) => {
+          inFlightTrackKeysRef.current.delete(key);
+          if (!playerMountedRef.current || latestCidRef.current !== reqCid) return;
+          loadedTrackCuesRef.current.set(key, cues);
           setTrackCuesMap((prev) => ({ ...prev, [track.lan]: cues }));
         })
-        .catch(() => {});
+        .catch(() => {
+          inFlightTrackKeysRef.current.delete(key);
+        });
     }
   }, [
+    cid,
     primaryTrack?.lan,
     primaryTrack?.cues,
+    primaryTrack?.subtitle_url,
     secondaryTrack?.lan,
     secondaryTrack?.cues,
+    secondaryTrack?.subtitle_url,
     proxyInfo,
     isMock,
-    trackCuesMap,
   ]);
 
   // 暴露给「喂给 AI」按钮：捕获当前帧 PNG bytes 与当前已加载字幕快照
@@ -1041,11 +1096,13 @@ export const VideoPlayer: React.FC<Props> = ({
       showToast("当前视频无可用原文字幕，无法发起 AI 翻译", "info");
       return;
     }
+    const reqCid = cid;
     setTranslatingLang(targetLang);
     try {
       let srcCues = trackCuesMap[sourceTrack.lan] || sourceTrack.cues;
       if (!srcCues?.length) {
         srcCues = await apiFetchSubtitleJson(sourceTrack.subtitle_url, proxyInfo, isMock);
+        if (latestCidRef.current !== reqCid) return;
         setTrackCuesMap((prev) => ({ ...prev, [sourceTrack.lan]: srcCues! }));
       }
       if (!srcCues.length) {
@@ -1058,7 +1115,7 @@ export const VideoPlayer: React.FC<Props> = ({
           : videoRef.current?.currentTime ?? currentTime;
       const generated = await apiTranslateSubtitleTrack(
         {
-          cid,
+          cid: reqCid,
           srcLang: sourceTrack.lan,
           targetLang,
           cues: srcCues,
@@ -1069,6 +1126,7 @@ export const VideoPlayer: React.FC<Props> = ({
         },
         isMock
       );
+      if (latestCidRef.current !== reqCid) return;
       setTranslatedTracks((prev) => [
         ...prev.filter((t) => t.lan !== generated.lan),
         generated,
@@ -1134,7 +1192,15 @@ export const VideoPlayer: React.FC<Props> = ({
         networkState: v.networkState,
         videoWidth: v.videoWidth,
         videoHeight: v.videoHeight,
-        bufferedSec: 0,
+        bufferedSec:
+          v.buffered.length > 0
+            ? Math.max(
+                0,
+                Number(
+                  (v.buffered.end(v.buffered.length - 1) - (v.currentTime || 0)).toFixed(1)
+                )
+              )
+            : 0,
         videoChunks: videoChunksLoadedRef.current,
         audioChunks: audioChunksLoadedRef.current,
         mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
@@ -1147,17 +1213,18 @@ export const VideoPlayer: React.FC<Props> = ({
           `mode=${playMode} codec=${activeCodecKindRef.current} host=${safeHost || "-"} ready=${v.readyState} net=${v.networkState} ct=${(v.currentTime || 0).toFixed(1)} size=${v.videoWidth}x${v.videoHeight}`
         );
 
-      const hasMp4 = Boolean(playUrlData?.fallback_durl?.length || playUrlData?.durl?.length);
-      if (
-        playMode === "dash" &&
-        hasMp4 &&
-        (v.currentTime || 0) < 1 &&
-        totalFailoverAttemptsRef.current < 12
-      ) {
-        totalFailoverAttemptsRef.current += 1;
-        setMp4CandidateIdx(0);
-        setPlayMode("mp4");
-        showToast("视频流缓冲停滞，已自动切换 MP4 兜底播放", "info");
+      if (playMode === "dash" && (v.currentTime || 0) < 1 && handlePlaybackFailureRef.current) {
+        // 统一走 classifyPlaybackError -> decideNextFailoverStep 决策器，避免双看门狗竞态直切 MP4
+        const info = classifyPlaybackError({
+          source: "timeout",
+          activeVideoHost: activeTrackMetaRef.current.videoHost,
+          activeAudioHost: activeTrackMetaRef.current.audioHost,
+          activeCodecKind: activeCodecKindRef.current,
+          hasBufferedData: v.buffered.length > 0 && v.buffered.end(0) > 0,
+          videoChunksLoaded: videoChunksLoadedRef.current,
+          audioChunksLoaded: audioChunksLoadedRef.current,
+        });
+        handlePlaybackFailureRef.current(info);
       }
     }, 8000);
     return () => window.clearTimeout(timer);
@@ -1192,7 +1259,15 @@ export const VideoPlayer: React.FC<Props> = ({
         networkState: videoEl?.networkState ?? 0,
         videoWidth: videoEl?.videoWidth ?? 0,
         videoHeight: videoEl?.videoHeight ?? 0,
-        bufferedSec: 0,
+        bufferedSec:
+          videoEl && videoEl.buffered.length > 0
+            ? Math.max(
+                0,
+                Number(
+                  (videoEl.buffered.end(videoEl.buffered.length - 1) - (videoEl.currentTime || 0)).toFixed(1)
+                )
+              )
+            : 0,
         videoChunks: videoChunksLoadedRef.current,
         audioChunks: audioChunksLoadedRef.current,
         mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
@@ -1540,6 +1615,7 @@ export const VideoPlayer: React.FC<Props> = ({
         setMp4CandidateIdx(decision.nextMp4Idx);
       }
     };
+    handlePlaybackFailureRef.current = handlePlaybackFailure;
 
     const bindNativeError = () => {
       nativeErrHandler = () => {
@@ -1766,6 +1842,7 @@ export const VideoPlayer: React.FC<Props> = ({
         dashPlayerRef.current = null;
       }
       if (cleanupMpd) cleanupMpd();
+      handlePlaybackFailureRef.current = null;
     };
   }, [
     playMode,
@@ -2866,8 +2943,12 @@ export const VideoPlayer: React.FC<Props> = ({
     setMiniDragPos(null);
     setIsDraggingMini(false);
     updateUiPreferences({ miniPlayerPos: finalPos });
-    window.setTimeout(() => {
+    if (suppressClickTimerRef.current) {
+      clearTimeout(suppressClickTimerRef.current);
+    }
+    suppressClickTimerRef.current = setTimeout(() => {
       suppressSurfaceClickRef.current = false;
+      suppressClickTimerRef.current = null;
     }, 120);
   };
 

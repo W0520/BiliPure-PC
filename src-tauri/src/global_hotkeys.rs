@@ -37,7 +37,8 @@ pub fn parse_hotkey_to_win32(spec: &str) -> Option<(u32, u32)> {
         }
         let lower = part.to_ascii_lowercase();
         match lower.as_str() {
-            "ctrl" | "control" | "meta" | "cmd" => modifiers |= MOD_CONTROL,
+            "ctrl" | "control" => modifiers |= MOD_CONTROL,
+            "meta" | "cmd" | "super" | "win" => modifiers |= 0x0008, // MOD_WIN
             "alt" | "option" => modifiers |= MOD_ALT,
             "shift" => modifiers |= MOD_SHIFT,
             _ => {
@@ -188,8 +189,9 @@ mod platform {
     const QS_POSTMESSAGE: u32 = 0x0008;
 
     pub struct Inner {
-        tx: Sender<HotkeyCommand>,
+        tx: Option<Sender<HotkeyCommand>>,
         thread_id: u32,
+        handle: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Inner {
@@ -197,7 +199,7 @@ mod platform {
             let (tx, rx) = mpsc::channel::<HotkeyCommand>();
             let (tid_tx, tid_rx) = mpsc::channel::<u32>();
 
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("bilipure-global-hotkeys".to_string())
                 .spawn(move || unsafe {
                     // 强制初始化线程消息队列
@@ -302,11 +304,28 @@ mod platform {
                             0,
                         );
                     }
-                })
-                .expect("无法启动桌面全局热键线程");
+                });
 
-            let thread_id = tid_rx.recv().unwrap_or(0);
-            Self { tx, thread_id }
+            match spawned {
+                Ok(handle) => {
+                    let thread_id = tid_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap_or(0);
+                    Self {
+                        tx: Some(tx),
+                        thread_id,
+                        handle: Some(handle),
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[global_hotkeys] 启动桌面全局热键线程失败，已降级禁用: {err}");
+                    Self {
+                        tx: None,
+                        thread_id: 0,
+                        handle: None,
+                    }
+                }
+            }
         }
 
         pub fn wake(&self) {
@@ -323,15 +342,20 @@ mod platform {
             enabled: bool,
             bindings: HashMap<String, String>,
         ) -> Result<GlobalHotkeySyncResult, String> {
+            let Some(ref tx) = self.tx else {
+                return Err("桌面全局热键线程未启动，已降级禁用".to_string());
+            };
+            if self.thread_id == 0 {
+                return Err("桌面全局热键线程初始化异常，请重启应用重试".to_string());
+            }
             let (reply_tx, reply_rx) = mpsc::channel();
-            self.tx
-                .send(HotkeyCommand::Sync {
-                    app,
-                    enabled,
-                    bindings,
-                    reply: reply_tx,
-                })
-                .map_err(|e| format!("发送全局热键指令失败: {e}"))?;
+            tx.send(HotkeyCommand::Sync {
+                app,
+                enabled,
+                bindings,
+                reply: reply_tx,
+            })
+            .map_err(|e| format!("发送全局热键指令失败: {e}"))?;
             self.wake();
             reply_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -339,13 +363,20 @@ mod platform {
         }
 
         pub fn clear(&self) {
-            let _ = self.tx.send(HotkeyCommand::Clear);
-            self.wake();
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send(HotkeyCommand::Clear);
+                self.wake();
+            }
         }
 
-        pub fn shutdown(&self) {
-            let _ = self.tx.send(HotkeyCommand::Shutdown);
-            self.wake();
+        pub fn shutdown(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(HotkeyCommand::Shutdown);
+                self.wake();
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -373,7 +404,7 @@ mod platform {
             })
         }
         pub fn clear(&self) {}
-        pub fn shutdown(&self) {}
+        pub fn shutdown(&mut self) {}
     }
 }
 
@@ -416,7 +447,7 @@ impl Default for GlobalHotkeyManager {
 
 impl Drop for GlobalHotkeyManager {
     fn drop(&mut self) {
-        if let Ok(guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.inner.lock() {
             guard.shutdown();
         }
     }

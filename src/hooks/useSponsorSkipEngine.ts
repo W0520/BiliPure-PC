@@ -410,9 +410,13 @@ export function useSponsorSkipEngine(
   const subtitlesRef = useRef(subtitles);
   subtitlesRef.current = subtitles;
 
+  const aiInFlightRef = useRef<string | null>(null);
   const triggerAiSponsorDetect = useCallback(
     async (forceRefresh = false) => {
       if (!bvid || !cid || mockMode) return;
+      const inFlightKey = `${bvid}:${cid}`;
+      if (aiInFlightRef.current === inFlightKey) return;
+      aiInFlightRef.current = inFlightKey;
       const mySession = aiSessionRef.current;
       setAiLoading(true);
       try {
@@ -492,6 +496,9 @@ export function useSponsorSkipEngine(
           detail: `调用失败: ${err instanceof Error ? err.message : String(err)}`,
         });
       } finally {
+        if (aiInFlightRef.current === `${bvid}:${cid}`) {
+          aiInFlightRef.current = null;
+        }
         if (mySession === aiSessionRef.current) {
           setAiLoading(false);
         }

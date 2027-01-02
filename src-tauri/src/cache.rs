@@ -204,6 +204,9 @@ pub struct ApiCacheHub {
     pub danmaku_seg: RwLock<TtlLruCache<Vec<DanmakuItem>>>,
     pub bsb: RwLock<TtlLruCache<SponsorFetchResponse>>,
     bsb_disk_map: RwLock<HashMap<String, DiskBsbEntry>>,
+    /// 单调递增版本号，防止 clear_all 后被在飞的旧快照写盘任务回写
+    bsb_disk_gen: Arc<std::sync::atomic::AtomicU64>,
+    bsb_disk_lock: Arc<tokio::sync::Mutex<()>>,
     pub video_detail_flight: InFlightCoalescer<Value>,
     pub danmaku_seg_flight: InFlightCoalescer<Vec<DanmakuItem>>,
     pub bsb_flight: InFlightCoalescer<SponsorFetchResponse>,
@@ -242,6 +245,8 @@ impl ApiCacheHub {
             danmaku_seg: RwLock::new(TtlLruCache::new(DANMAKU_SEG_CAP)),
             bsb: RwLock::new(bsb_cache),
             bsb_disk_map: RwLock::new(disk_map),
+            bsb_disk_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            bsb_disk_lock: Arc::new(tokio::sync::Mutex::new(())),
             video_detail_flight: InFlightCoalescer::new(),
             danmaku_seg_flight: InFlightCoalescer::new(),
             bsb_flight: InFlightCoalescer::new(),
@@ -295,13 +300,28 @@ impl ApiCacheHub {
 
         if let Some(ref path) = self.bsb_disk_path {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Ok(json) = serde_json::to_string(&snapshot) {
-                    let tmp = path.with_extension("json.tmp");
-                    if fs::write(&tmp, json.as_bytes()).is_ok() {
-                        let _ = fs::rename(&tmp, &path);
-                    }
+            let gen = self
+                .bsb_disk_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let gen_ref = Arc::clone(&self.bsb_disk_gen);
+            let lock_ref = Arc::clone(&self.bsb_disk_lock);
+            tokio::spawn(async move {
+                let _disk_guard = lock_ref.lock().await;
+                if gen_ref.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return;
                 }
+                let _ = tokio::task::spawn_blocking(move || {
+                    if gen_ref.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    if let Ok(json) = serde_json::to_string(&snapshot) {
+                        if let Err(err) = crate::storage::atomic_write_bytes(&path, json.as_bytes()) {
+                            eprintln!("[cache] 写入 bsb_cache.json 失败: {err}");
+                        }
+                    }
+                })
+                .await;
             });
         }
     }
@@ -350,6 +370,8 @@ impl ApiCacheHub {
     }
 
     pub async fn clear_all(&self, rl: RateLimitSnapshot) -> CacheStatsDto {
+        self.bsb_disk_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         {
             self.video_detail.write().await.clear();
             self.danmaku_seg.write().await.clear();
@@ -357,6 +379,7 @@ impl ApiCacheHub {
             self.bsb_disk_map.write().await.clear();
         }
         if let Some(ref path) = self.bsb_disk_path {
+            let _disk_guard = self.bsb_disk_lock.lock().await;
             let _ = fs::remove_file(path);
         }
         self.stats(rl).await

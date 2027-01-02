@@ -118,12 +118,31 @@ pub fn decode_live_frames(raw: &[u8], depth: u8) -> Vec<(u32, Vec<u8>)> {
             if limited.read_to_end(&mut decompressed).is_ok() {
                 out.extend(decode_live_frames(&decompressed, depth + 1));
             }
+        } else if operation == OP_COMMAND && protover == 3 {
+            // 当前未引入 brotli 依赖，显式丢弃避免将压缩字节误作 JSON 解析
         } else {
             out.push((operation, body.to_vec()));
         }
         offset += packet_len;
     }
     out
+}
+
+/// 校验服务端返回的 `OP_AUTH_REPLY`（op=8）帧是否认证成功
+pub fn is_auth_reply_ok(raw: &[u8]) -> Option<bool> {
+    for (op, body) in decode_live_frames(raw, 0) {
+        if op == OP_AUTH_REPLY {
+            if body.is_empty() {
+                return Some(true);
+            }
+            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                return Some(code == 0);
+            }
+            return Some(false);
+        }
+    }
+    None
 }
 
 /// 纯净消息过滤器：仅提取纯文本 `DANMU_MSG*`、`ONLINE_RANK_COUNT`、`LIVE`、`PREPARING`；
@@ -445,23 +464,34 @@ impl LiveDanmakuManager {
                 .unwrap_or(0);
             let buvid = cookies.get("buvid3").map(String::as_str);
 
-            let (token, hosts) = match fetch_danmu_info(&client, room_id).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    emit_ws_status(
-                        &app,
-                        room_id,
-                        "disconnected",
-                        &format!("弹幕连接初始化失败，已降级历史轮询: {err}"),
-                    );
-                    manager.cleanup_if_gen(room_id, generation).await;
-                    return;
-                }
-            };
-
             let mut attempt = 0usize;
             loop {
                 if *cancel_rx.borrow() {
+                    break;
+                }
+                // 每次连接/重连都刷新 token 与节点列表，避免复用过期凭证
+                let (token, hosts) = match fetch_danmu_info(&client, room_id).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        attempt += 1;
+                        if attempt > MAX_RECONNECT_ATTEMPTS {
+                            emit_ws_status(
+                                &app,
+                                room_id,
+                                "disconnected",
+                                &format!("弹幕连接初始化失败，已降级历史轮询: {err}"),
+                            );
+                            break;
+                        }
+                        let backoff_secs = 2u64.pow((attempt as u32).min(3));
+                        tokio::select! {
+                            _ = cancel_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        continue;
+                    }
+                };
+                if hosts.is_empty() {
                     break;
                 }
                 let entry = &hosts[attempt % hosts.len()];
@@ -487,43 +517,86 @@ impl LiveDanmakuManager {
                     Ok(Ok((ws_stream, _))) => {
                         let (mut write, mut read) = ws_stream.split();
                         let auth_bytes = build_auth_packet(room_id, uid, &token, buvid);
-                        if write.send(Message::Binary(auth_bytes)).await.is_err() {
-                            // 写入失败触发重连
-                        } else {
-                            emit_ws_status(&app, room_id, "connected", "实时弹幕已连接");
-                            attempt = 0;
-                            let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
-                            // 跳过立即触发的第一拍，避免刚认证完立刻发心跳
-                            heartbeat.tick().await;
-
-                            loop {
-                                tokio::select! {
-                                    _ = cancel_rx.changed() => {
-                                        let _ = write.send(Message::Close(None)).await;
-                                        manager.cleanup_if_gen(room_id, generation).await;
-                                        return;
-                                    }
-                                    _ = heartbeat.tick() => {
-                                        if write.send(Message::Binary(build_heartbeat_packet())).await.is_err() {
-                                            break;
+                        if write.send(Message::Binary(auth_bytes)).await.is_ok() {
+                            // 必须收到 OP_AUTH_REPLY 且 code == 0 才允许清零 attempt；同时监听 cancel_rx 支持切房秒退
+                            let auth_ok = tokio::time::timeout(Duration::from_secs(10), async {
+                                loop {
+                                    tokio::select! {
+                                        _ = cancel_rx.changed() => {
+                                            if *cancel_rx.borrow() {
+                                                let _ = write.send(Message::Close(None)).await;
+                                                return false;
+                                            }
+                                        }
+                                        msg_opt = read.next() => {
+                                            let Some(msg) = msg_opt else {
+                                                return false;
+                                            };
+                                            match msg {
+                                                Ok(Message::Binary(data)) => {
+                                                    if let Some(ok) = is_auth_reply_ok(&data) {
+                                                        return ok;
+                                                    }
+                                                }
+                                                Ok(Message::Ping(payload)) => {
+                                                    let _ = write.send(Message::Pong(payload)).await;
+                                                }
+                                                Ok(Message::Close(_)) | Err(_) => return false,
+                                                _ => {}
+                                            }
                                         }
                                     }
-                                    msg = read.next() => {
-                                        match msg {
-                                            Some(Ok(Message::Binary(data))) => {
-                                                // 仅解析纯文本弹幕与房间状态，忽略 OP_AUTH_REPLY 与全部噪音
-                                                let events = parse_pure_live_packet(room_id, &data);
-                                                for evt in events {
-                                                    let _ = app.emit("live-danmaku", &evt);
-                                                }
-                                            }
-                                            Some(Ok(Message::Ping(payload))) => {
-                                                let _ = write.send(Message::Pong(payload)).await;
-                                            }
-                                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                }
+                            })
+                            .await
+                            .unwrap_or(false);
+
+                            if auth_ok {
+                                emit_ws_status(&app, room_id, "connected", "实时弹幕已连接");
+                                attempt = 0;
+                                let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+                                // 跳过立即触发的第一拍，避免刚认证完立刻发心跳
+                                heartbeat.tick().await;
+                                let idle_timeout = Duration::from_secs(75);
+                                let mut last_inbound = tokio::time::Instant::now();
+
+                                loop {
+                                    tokio::select! {
+                                        _ = cancel_rx.changed() => {
+                                            let _ = write.send(Message::Close(None)).await;
+                                            manager.cleanup_if_gen(room_id, generation).await;
+                                            return;
+                                        }
+                                        _ = heartbeat.tick() => {
+                                            if last_inbound.elapsed() > idle_timeout {
+                                                // 半开 TCP 假死检测：主动断开触发重连
                                                 break;
                                             }
-                                            _ => {}
+                                            if write.send(Message::Binary(build_heartbeat_packet())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        msg = read.next() => {
+                                            match msg {
+                                                Some(Ok(Message::Binary(data))) => {
+                                                    last_inbound = tokio::time::Instant::now();
+                                                    let events = parse_pure_live_packet(room_id, &data);
+                                                    for evt in events {
+                                                        let _ = app.emit("live-danmaku", &evt);
+                                                    }
+                                                }
+                                                Some(Ok(Message::Ping(payload))) => {
+                                                    last_inbound = tokio::time::Instant::now();
+                                                    let _ = write.send(Message::Pong(payload)).await;
+                                                }
+                                                Some(Ok(Message::Pong(_))) => {
+                                                    last_inbound = tokio::time::Instant::now();
+                                                }
+                                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                                    break;
+                                                }
+                                                _ => {}
+                                            }
                                         }
                                     }
                                 }
@@ -563,19 +636,29 @@ impl LiveDanmakuManager {
                 }
             }
 
-            let _ = OP_AUTH_REPLY;
             manager.cleanup_if_gen(room_id, generation).await;
         });
 
-        let mut guard = self.sessions.lock().await;
-        guard.insert(
-            room_id,
-            LiveSessionHandle {
-                generation,
-                cancel_tx,
-                task,
-            },
-        );
+        let old_handle = {
+            let mut guard = self.sessions.lock().await;
+            guard.insert(
+                room_id,
+                LiveSessionHandle {
+                    generation,
+                    cancel_tx,
+                    task,
+                },
+            )
+        };
+        if let Some(mut h) = old_handle {
+            let _ = h.cancel_tx.send(true);
+            if tokio::time::timeout(Duration::from_millis(200), &mut h.task)
+                .await
+                .is_err()
+            {
+                h.task.abort();
+            }
+        }
         Ok(())
     }
 
@@ -594,9 +677,15 @@ impl LiveDanmakuManager {
             let mut guard = self.sessions.lock().await;
             guard.remove(&room_id)
         };
-        if let Some(h) = handle {
+        if let Some(mut h) = handle {
             let _ = h.cancel_tx.send(true);
-            h.task.abort();
+            // 允许 select! 分支先发出 Close 帧，超时再强制 abort
+            if tokio::time::timeout(Duration::from_millis(300), &mut h.task)
+                .await
+                .is_err()
+            {
+                h.task.abort();
+            }
         }
     }
 
@@ -716,5 +805,28 @@ mod tests {
         assert_eq!(events[1].online, Some(5678));
         assert_eq!(events[2].kind, "status");
         assert_eq!(events[2].live_status, Some(0));
+    }
+
+    #[test]
+    fn test_decode_live_frames_rejects_zlib_bomb_and_validates_auth_reply() {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&vec![0u8; 6 * 1024 * 1024]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let bomb_pkt = build_live_packet(OP_COMMAND, 2, &compressed);
+        assert!(parse_pure_live_packet(10001, &bomb_pkt).is_empty());
+
+        // 截断包不 panic
+        assert!(parse_pure_live_packet(10001, &bomb_pkt[..12]).is_empty());
+
+        // protover=3 (brotli 未启用) 安全跳过
+        let br_pkt = build_live_packet(OP_COMMAND, 3, b"not-json-compressed");
+        assert!(parse_pure_live_packet(10001, &br_pkt).is_empty());
+
+        // OP_AUTH_REPLY 校验
+        let auth_ok = build_live_packet(OP_AUTH_REPLY, 1, br#"{"code":0}"#);
+        let auth_fail = build_live_packet(OP_AUTH_REPLY, 1, br#"{"code":-101}"#);
+        assert_eq!(is_auth_reply_ok(&auth_ok), Some(true));
+        assert_eq!(is_auth_reply_ok(&auth_fail), Some(false));
+        assert_eq!(is_auth_reply_ok(&br_pkt), None);
     }
 }

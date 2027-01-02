@@ -152,6 +152,36 @@ impl ProxyServerInfo {
     pub async fn register_local_file(&self, id: String, path: PathBuf) {
         self.local_files.write().await.insert(id, path);
     }
+
+    pub async fn unregister_local_file(&self, id: &str) {
+        self.local_files.write().await.remove(id);
+    }
+}
+
+/// 严格校验字幕 JSON 下载链接（仅允许 https、B 站官方/CDN 后缀、禁止私网/回环/裸 IP）
+pub fn is_allowed_subtitle_url(raw: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| "字幕 URL 格式不合法".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("仅允许 HTTPS 协议的字幕链接".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("字幕链接不得包含 userinfo 凭据".to_string());
+    }
+    if parsed.port().is_some() {
+        return Err("字幕链接不允许使用非默认端口".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| "字幕 URL 缺少主机名".to_string())?;
+    if host == "localhost" || is_forbidden_ip_str(&host) || host.parse::<IpAddr>().is_ok() {
+        return Err(format!("已拦截不安全的字幕主机: {host}"));
+    }
+    const SUBTITLE_ALLOWED_SUFFIXES: &[&str] = &["hdslb.com", "bilibili.com"];
+    if !host_matches_suffix(&host, SUBTITLE_ALLOWED_SUFFIXES) {
+        return Err(format!("字幕域名不在官方白名单内: {host}"));
+    }
+    Ok(parsed)
 }
 
 #[derive(Deserialize)]
@@ -532,7 +562,21 @@ async fn fetch_upstream_media(
     let mut active_mode: &'static str = "sys";
 
     let mut hops = 0usize;
+    let mut total_attempts = 0usize;
+    const MAX_TOTAL_ATTEMPTS: usize = 8;
     loop {
+        total_attempts += 1;
+        if total_attempts > MAX_TOTAL_ATTEMPTS {
+            let host = current_url.host_str().unwrap_or("");
+            record_proxy_diag(state, kind, host, Some(502), "retry_budget_exhausted", active_mode);
+            return Err(cors_diag_error(
+                origin_ref,
+                StatusCode::BAD_GATEWAY,
+                host,
+                "retry_budget_exhausted",
+                "[RETRY_BUDGET] Upstream retry budget exhausted".to_string(),
+            ));
+        }
         let active_client = if use_direct {
             &state.direct_client
         } else {
@@ -574,6 +618,8 @@ async fn fetch_upstream_media(
                         && (state.allow_localhost_upstream || !is_forbidden_ip_str(&host));
                     if is_allowed && http_url.set_scheme("http").is_ok() {
                         current_url = http_url;
+                        // 明文降级严禁携带登录态 Cookie（防 MITM/TLS 劫持泄露凭证）
+                        send_cookie = false;
                         tried_http_fallback = true;
                         active_mode = "http_fallback";
                         continue;
@@ -726,13 +772,15 @@ async fn fetch_upstream_media(
                 ));
             }
             let next_url = upgrade_media_url_to_https(next_url, state.allow_localhost_upstream);
-            // 仅当跳转目标离开 B 站视频 Cookie 域或命中私网 IP 时强制剥离 Cookie
-            if !is_bili_video_cookie_host(&next_host) || is_forbidden_ip_str(&next_host) {
+            // 跳转至明文 HTTP、离开 B 站视频 Cookie 域或命中私网 IP 时一律剥离 Cookie
+            if next_url.scheme() != "https"
+                || !is_bili_video_cookie_host(&next_host)
+                || is_forbidden_ip_str(&next_host)
+            {
                 send_cookie = false;
             }
             current_url = next_url;
-            tried_http_fallback = false;
-            tried_no_origin = false;
+            // 不再每跳重置 tried_http_fallback / tried_no_origin，避免重定向循环放大请求次数
             hops += 1;
             continue;
         }
@@ -854,6 +902,23 @@ async fn forward_media_request(
         );
     }
 
+    let max_body_bytes: Option<u64> = match kind {
+        ProxyKind::Image => Some(25 * 1024 * 1024),   // 图片最大 25MB
+        ProxyKind::Subtitle => Some(5 * 1024 * 1024), // 字幕最大 5MB
+        _ => None,
+    };
+    if let Some(limit) = max_body_bytes {
+        if let Some(cl) = upstream_resp.content_length() {
+            if cl > limit {
+                return cors_error(
+                    origin_ref,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("Upstream response exceeds size limit ({cl} > {limit} bytes)"),
+                );
+            }
+        }
+    }
+
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
@@ -866,6 +931,14 @@ async fn forward_media_request(
             match chunk_res {
                 Ok(ref bytes) => {
                     bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                    if let Some(limit) = max_body_bytes {
+                        if bytes_sent > limit {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "Upstream response exceeded size limit",
+                            ));
+                        }
+                    }
                 }
                 Err(ref err) => {
                     if !logged {
@@ -889,7 +962,7 @@ async fn forward_media_request(
                     }
                 }
             }
-            chunk_res
+            chunk_res.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
         });
         Body::from_stream(monitored)
     };
@@ -1328,7 +1401,12 @@ async fn handle_local_file(
         (0, total_len - 1, false)
     };
 
-    let chunk_len = (end - start + 1).min(4 * 1024 * 1024); // 单次最多流式读取 4MB 切片，配合 Range 按需拉取
+    // 仅在 206 Range 局部请求时按 4MB 切片；无 Range 的 200 OK 必须流式返回完整文件，避免静默截断
+    let chunk_len = if is_partial {
+        (end - start + 1).min(4 * 1024 * 1024)
+    } else {
+        total_len
+    };
     let actual_end = start + chunk_len - 1;
 
     if let Ok(hv) = HeaderValue::from_str(&chunk_len.to_string()) {
@@ -1355,12 +1433,24 @@ async fn handle_local_file(
     if file.seek(SeekFrom::Start(start)).await.is_err() {
         return cors_error(origin_ref, StatusCode::INTERNAL_SERVER_ERROR, "Seek failed".to_string());
     }
-    let mut buf = vec![0u8; chunk_len as usize];
-    if file.read_exact(&mut buf).await.is_err() {
-        return cors_error(origin_ref, StatusCode::INTERNAL_SERVER_ERROR, "Read failed".to_string());
-    }
+    let stream = futures_util::stream::try_unfold(
+        (file, chunk_len),
+        |(mut f, remaining)| async move {
+            if remaining == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let to_read = remaining.min(64 * 1024) as usize;
+            let mut buf = vec![0u8; to_read];
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            Ok(Some((buf, (f, remaining - n as u64))))
+        },
+    );
 
-    let mut resp = Response::new(Body::from(buf));
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = if is_partial {
         StatusCode::PARTIAL_CONTENT
     } else {
@@ -2592,5 +2682,52 @@ sub/playlist_720.m3u8?token=xyz
         );
         let received = resp.bytes().await.unwrap();
         assert_eq!(received.as_ref(), gz_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn test_local_file_full_get_over_4mb_and_unregister() {
+        let base = std::env::temp_dir().join(format!(
+            "bilipure_local_full_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file_path = base.join("big.mp4");
+        let expected_len = 5 * 1024 * 1024 + 37;
+        std::fs::write(&file_path, vec![0x5Au8; expected_len]).unwrap();
+
+        let storage = Arc::new(AppStorage::load_or_init(base.clone()).unwrap());
+        let diag = Arc::new(DiagnosticLogBuffer::new());
+        let proxy = start_proxy_internal(Some(storage), Some(diag), true)
+            .await
+            .unwrap();
+        proxy
+            .register_local_file("big_task".to_string(), file_path)
+            .await;
+
+        let url = format!("http://127.0.0.1:{}/local?id=big_task&token={}", proxy.port, proxy.token);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.len(), expected_len, "无 Range 的 200 OK 不得截断为 4MB");
+
+        // 注销后应立即返回 404
+        proxy.unregister_local_file("big_task").await;
+        let resp_after = client.get(&url).send().await.unwrap();
+        assert_eq!(resp_after.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_is_allowed_subtitle_url_whitelist() {
+        assert!(is_allowed_subtitle_url("https://aisubtitle.hdslb.com/bfs/subtitle/a.json").is_ok());
+        assert!(is_allowed_subtitle_url("https://i0.hdslb.com/bfs/ai_subtitle/b.json").is_ok());
+        assert!(is_allowed_subtitle_url("http://aisubtitle.hdslb.com/a.json").is_err());
+        assert!(is_allowed_subtitle_url("https://127.0.0.1/a.json").is_err());
+        assert!(is_allowed_subtitle_url("https://evil.example.com/a.json").is_err());
+        assert!(is_allowed_subtitle_url("https://user:pass@aisubtitle.hdslb.com/a.json").is_err());
+        assert!(is_allowed_subtitle_url("https://aisubtitle.hdslb.com:8443/a.json").is_err());
     }
 }

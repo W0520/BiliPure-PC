@@ -1,3 +1,4 @@
+import { GITHUB_RELEASES_URL } from "../config/appIdentity";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { formatDuration } from "../utils/format";
@@ -1312,7 +1313,9 @@ export async function apiReportPlayProgress(
     progressSecs: Math.max(0, Math.floor(progressSecs)),
     epid: epid && epid > 0 ? epid : null,
     sid: sid && sid > 0 ? sid : null,
-  }).catch(() => {});
+  }).catch((err) => {
+    console.debug("[api] report_play_progress 失败:", err);
+  });
 }
 
 export async function apiGetWatchLater(mockMode: boolean): Promise<{ needLogin: boolean; items: VideoCardItem[] }> {
@@ -2530,7 +2533,7 @@ export async function apiCheckGithubUpdate(): Promise<UpdateCheckResult> {
       releaseName: `BiliPure PC v${appVer}`,
       releaseNotes: "当前为浏览器预览模式，请在桌面端使用手动检查更新与一键热更新。",
       publishedAt: new Date().toISOString(),
-      releaseUrl: "https://github.com/W0520/BiliPure-PC/releases",
+      releaseUrl: GITHUB_RELEASES_URL,
       assetName: null,
       assetSize: null,
       downloadUrl: null,

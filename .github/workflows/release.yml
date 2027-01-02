@@ -65,12 +65,24 @@ jobs:
           }
           $cargoVer = $Matches[1]
 
+          $pkgLock = Get-Content -LiteralPath "package-lock.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $pkgLockVer = [string]$pkgLock.version
+          $pkgLockRootVer = [string]$pkgLock.packages."".version
+
+          $cargoLockText = Get-Content -LiteralPath "src-tauri/Cargo.lock" -Raw -Encoding UTF8
+          if ($cargoLockText -notmatch '(?ms)^\[\[package\]\]\s*\r?\nname\s*=\s*"bilipure-pc"\s*\r?\nversion\s*=\s*"([^"]+)"') {
+            throw "Failed to parse bilipure-pc version from src-tauri/Cargo.lock"
+          }
+          $cargoLockVer = $Matches[1]
+
           Write-Host "package.json version:            $pkgVer"
+          Write-Host "package-lock.json version:       $pkgLockVer (root: $pkgLockRootVer)"
           Write-Host "src-tauri/Cargo.toml version:    $cargoVer"
+          Write-Host "src-tauri/Cargo.lock version:    $cargoLockVer"
           Write-Host "src-tauri/tauri.conf.json ver:   $tauriVer"
 
-          if (($pkgVer -ne $cargoVer) -or ($pkgVer -ne $tauriVer)) {
-            throw "Version mismatch across package.json ($pkgVer), Cargo.toml ($cargoVer), and tauri.conf.json ($tauriVer)."
+          if (($pkgVer -ne $cargoVer) -or ($pkgVer -ne $tauriVer) -or ($pkgVer -ne $pkgLockVer) -or ($pkgVer -ne $pkgLockRootVer) -or ($pkgVer -ne $cargoLockVer)) {
+            throw "Version mismatch across package.json ($pkgVer), package-lock.json ($pkgLockVer/$pkgLockRootVer), Cargo.toml ($cargoVer), Cargo.lock ($cargoLockVer), and tauri.conf.json ($tauriVer)."
           }
 
           if ("${{ github.event_name }}" -eq "push") {
@@ -79,6 +91,16 @@ jobs:
             Write-Host "git tag version:                 $tagVer (from $tagName)"
             if ($tagVer -ne $pkgVer) {
               throw "Tag version ($tagVer) does not match project version ($pkgVer)."
+            }
+          } elseif ("${{ inputs.publish_release }}" -eq "true") {
+            $expectedTag = "v$pkgVer"
+            $remoteTagLine = (git ls-remote --tags origin "refs/tags/$expectedTag" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $remoteTagLine) {
+              $remoteSha = ($remoteTagLine -split '\s+')[0].Trim()
+              $headSha = (git rev-parse HEAD).Trim()
+              if ($remoteSha -ne $headSha) {
+                throw "Remote tag $expectedTag already exists at $remoteSha (HEAD is $headSha). Refusing to publish mismatched workflow_dispatch release."
+              }
             }
           }
 
@@ -205,6 +227,21 @@ jobs:
             throw "Missing release executable: $exePath"
           }
 
+          $resolvedExe = (Resolve-Path -LiteralPath $exePath).Path
+          $exeBytes = [System.IO.File]::ReadAllBytes($resolvedExe)
+          $exePeOff = [System.BitConverter]::ToInt32($exeBytes, 0x3C)
+          $exeMachine = [System.BitConverter]::ToUInt16($exeBytes, $exePeOff + 4)
+          if ($exeMachine -ne 0x8664) {
+            throw "bilipure-pc.exe is not x64 (PE Machine=0x$($exeMachine.ToString('X')))"
+          }
+          $importedDlls = @(Get-PeImportedDlls -Path $resolvedExe)
+          Write-Host "PE x64 verified; imported DLLs ($($importedDlls.Count)): $($importedDlls -join ', ')"
+          $forbiddenMingw = @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")
+          $badImports = @($importedDlls | Where-Object { $forbiddenMingw -icontains $_ })
+          if ($badImports.Count -gt 0) {
+            throw "bilipure-pc.exe unexpectedly imports MinGW runtime DLL(s): $($badImports -join ', ')"
+          }
+
           $dllPath = Join-Path $releaseDir "WebView2Loader.dll"
           $includeWebView2Dll = $false
           if (Test-Path -LiteralPath $dllPath) {
@@ -214,16 +251,12 @@ jobs:
             $foundDlls = @(Get-ChildItem -LiteralPath $releaseDir -Recurse -Filter "WebView2Loader.dll" -File -ErrorAction SilentlyContinue)
             if ($foundDlls.Count -gt 0) {
               $x64Dll = $foundDlls | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-              if ($null -ne $x64Dll) {
-                $dllPath = $x64Dll.FullName
-              } else {
-                $dllPath = $foundDlls[0].FullName
+              if ($null -eq $x64Dll) {
+                throw "Found WebView2Loader.dll under $releaseDir, but none matched x64 architecture."
               }
+              $dllPath = $x64Dll.FullName
               $includeWebView2Dll = $true
             } else {
-              $resolvedExe = (Resolve-Path -LiteralPath $exePath).Path
-              $importedDlls = @(Get-PeImportedDlls -Path $resolvedExe)
-              Write-Host "PE imported DLLs ($($importedDlls.Count)): $($importedDlls -join ', ')"
               $requiresLoader = @($importedDlls | Where-Object { $_ -ieq "WebView2Loader.dll" })
               if ($requiresLoader.Count -gt 0) {
                 throw "bilipure-pc.exe imports WebView2Loader.dll, but WebView2Loader.dll was not found anywhere under $releaseDir"
@@ -285,6 +318,9 @@ jobs:
           if ($nsisFiles.Count -ne 1) {
             throw "Expected exactly 1 NSIS *-setup.exe installer under $nsisDir, found $($nsisFiles.Count)."
           }
+          if ($nsisFiles[0].Length -lt 1048576) {
+            throw "NSIS installer looks too small ($($nsisFiles[0].Length) bytes): $($nsisFiles[0].FullName)"
+          }
           $setupName = "BiliPure-PC-v$ver-x64-setup.exe"
           $setupPath = Join-Path $outDir $setupName
           Copy-Item -LiteralPath $nsisFiles[0].FullName -Destination $setupPath -Force
@@ -343,6 +379,11 @@ jobs:
           name: bilipure-pc-release-artifacts
           path: release-artifacts
 
+      - name: Verify artifact SHA-256 checksums before publishing
+        run: |
+          cd release-artifacts
+          tr -d '\r' < SHA256SUMS.txt | grep -v '^#' | grep -v '^$' | sha256sum -c -
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -354,8 +395,8 @@ jobs:
           fail_on_unmatched_files: true
           body: |
             > **未签名构建提示 / Unsigned Build Notice**
-            > 当前发布包**尚未进行代码签名**（未获得 SignPath Foundation 或商业 EV 证书）。首次运行时可能触发 Windows SmartScreen 提示，请在运行前核对本页附件 `SHA256SUMS.txt` 中的 SHA-256 校验值。详见 [CODE_SIGNING_POLICY.md](https://github.com/W0520/BiliPure-PC/blob/main/CODE_SIGNING_POLICY.md)。
+            > 当前发布包**尚未进行代码签名**（未获得 SignPath Foundation 或商业 EV 证书）。首次运行时可能触发 Windows SmartScreen 提示，请在运行前核对本页附件 `SHA256SUMS.txt` 中的 SHA-256 校验值。详见 [CODE_SIGNING_POLICY.md](${{ github.server_url }}/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md)。
             >
-            > Current release binaries are **not code-signed yet**. Windows SmartScreen may show a warning on first launch. Please verify SHA-256 checksums against `SHA256SUMS.txt` before running. See [CODE_SIGNING_POLICY.md](https://github.com/W0520/BiliPure-PC/blob/main/CODE_SIGNING_POLICY.md) for details.
+            > Current release binaries are **not code-signed yet**. Windows SmartScreen may show a warning on first launch. Please verify SHA-256 checksums against `SHA256SUMS.txt` before running. See [CODE_SIGNING_POLICY.md](${{ github.server_url }}/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md) for details.
           files: |
             release-artifacts/*

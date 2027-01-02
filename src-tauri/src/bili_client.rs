@@ -630,10 +630,23 @@ impl BiliClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| non_empty_trimmed(Some(s)));
 
+        let status_code = resp.status().as_u16();
+        if status_code == 412 || status_code == 429 {
+            let _ = self.rate_limiter.record_rate_limit(status_code, None).await;
+            return Err(format!("触发 B 站风控限流 (HTTP {status_code})，请稍后再试"));
+        }
+        if !resp.status().is_success() {
+            return Err(format!("提交操作返回异常 HTTP {status_code}"));
+        }
+
         let body = resp
             .json::<Value>()
             .await
             .map_err(|e| format!("解析操作响应失败: {e}"))?;
+        let api_code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        if api_code == -412 || api_code == -509 {
+            let _ = self.rate_limiter.record_rate_limit(200, None).await;
+        }
         Ok((body, header_voucher, header_vtoken))
     }
 
@@ -696,9 +709,24 @@ impl BiliClient {
             .await
             .map_err(|e| format!("提交操作失败: {e}"))?;
 
-        resp.json::<Value>()
+        let status_code = resp.status().as_u16();
+        if status_code == 412 || status_code == 429 {
+            let _ = self.rate_limiter.record_rate_limit(status_code, None).await;
+            return Err(format!("触发 B 站风控限流 (HTTP {status_code})，请稍后再试"));
+        }
+        if !resp.status().is_success() {
+            return Err(format!("提交操作返回异常 HTTP {status_code}"));
+        }
+
+        let body = resp
+            .json::<Value>()
             .await
-            .map_err(|e| format!("解析操作响应失败: {e}"))
+            .map_err(|e| format!("解析操作响应失败: {e}"))?;
+        let api_code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        if api_code == -412 || api_code == -509 {
+            let _ = self.rate_limiter.record_rate_limit(200, None).await;
+        }
+        Ok(body)
     }
 
     pub async fn ensure_wbi_keys(&self) -> Result<WbiKeys, String> {
@@ -760,14 +788,23 @@ impl BiliClient {
         referer: &str,
         origin: &str,
     ) -> Result<Value, String> {
-        let keys = self.ensure_wbi_keys().await?;
+        let _ = self.ensure_wbi_keys().await?;
+        let (ver, keys) = match self.wbi_cache.get_valid_with_version().await {
+            Some(pair) => pair,
+            None => (0, self.ensure_wbi_keys().await?),
+        };
         let query = wbi::sign_params(&params, &keys.img_key, &keys.sub_key);
         let full_url = format!("{base_url}?{query}");
         let res = self.get_json_with_headers(&full_url, referer, origin).await?;
 
         let code = res.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
         if code == -403 || code == -352 {
-            self.wbi_cache.invalidate().await;
+            // 仅当缓存版本未变化时才清空，避免并发请求互相踩踏刚刷新的 WBI Key
+            if ver > 0 {
+                self.wbi_cache.invalidate_if_version(ver).await;
+            } else {
+                self.wbi_cache.invalidate().await;
+            }
             let refreshed = self.ensure_wbi_keys().await?;
             let retry_query = wbi::sign_params(&params, &refreshed.img_key, &refreshed.sub_key);
             return self
@@ -2734,10 +2771,11 @@ impl BiliClient {
         } else {
             trimmed.to_string()
         };
-        self.guard_url(&full_url).await?;
+        let validated_url = crate::proxy::is_allowed_subtitle_url(&full_url)?;
+        self.guard_url(validated_url.as_str()).await?;
         let resp = self
             .http
-            .get(&full_url)
+            .get(validated_url)
             .header(USER_AGENT, DEFAULT_USER_AGENT)
             .header(REFERER, "https://www.bilibili.com/")
             .send()
@@ -2746,9 +2784,23 @@ impl BiliClient {
         if !resp.status().is_success() {
             return Err(format!("字幕请求返回 {}", resp.status()));
         }
-        let json: Value = resp
-            .json()
-            .await
+        const MAX_SUBTITLE_BYTES: u64 = 5 * 1024 * 1024;
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_SUBTITLE_BYTES {
+                return Err(format!("字幕响应体过大 ({cl} bytes)，已拒绝解析"));
+            }
+        }
+        let mut raw_bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| format!("读取字幕响应流失败: {e}"))?;
+            if (raw_bytes.len() as u64).saturating_add(chunk.len() as u64) > MAX_SUBTITLE_BYTES {
+                return Err("字幕响应体超过 5MB 安全上限，已中止".to_string());
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let json: Value = serde_json::from_slice(&raw_bytes)
             .map_err(|e| format!("解析字幕 JSON 失败: {e}"))?;
         let body = json
             .get("body")
@@ -3301,14 +3353,21 @@ fn clean_resolved_bili_url(url: &url::Url) -> String {
     cleaned.into()
 }
 
-/// 安全解析 b23.tv 短链：独立无 Cookie 客户端、手动跟随最多 3 跳并逐跳校验域名与私网拦截。
+/// 安全解析 b23.tv 短链：复用独立无 Cookie 客户端、手动跟随最多 3 跳并逐跳校验域名与私网拦截。
 pub async fn resolve_b23_short_url(raw_url: &str) -> Result<String, String> {
     let mut current = validate_b23_input_url(raw_url)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("创建短链解析客户端失败: {e}"))?;
+    static B23_HTTP_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let client = B23_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| format!("创建短链解析客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
 
     for hop in 0..=B23_MAX_REDIRECT_HOPS {
         let resp = client

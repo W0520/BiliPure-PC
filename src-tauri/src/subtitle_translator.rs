@@ -145,7 +145,66 @@ pub fn write_cached_subtitle(
     let path = subtitle_cache_path(app_data_dir, track.cid, &track.src_lang, &track.target_lang);
     let json = serde_json::to_string_pretty(track)
         .map_err(|e| format!("序列化翻译字幕失败: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入翻译字幕缓存失败: {e}"))
+    crate::storage::atomic_write_bytes(&path, json.as_bytes())
+        .map_err(|e| format!("写入翻译字幕缓存失败: {e}"))
+}
+
+type CancelRegistryMap = std::collections::HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>;
+
+fn next_cancel_gen() -> u64 {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn translation_cancel_registry() -> &'static AsyncMutex<CancelRegistryMap> {
+    static REG: std::sync::OnceLock<AsyncMutex<CancelRegistryMap>> = std::sync::OnceLock::new();
+    REG.get_or_init(|| AsyncMutex::new(std::collections::HashMap::new()))
+}
+
+struct TranslationCancelGuard {
+    key: String,
+    generation: u64,
+}
+
+impl Drop for TranslationCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = translation_cancel_registry().try_lock() {
+            if guard.get(&self.key).is_some_and(|(gen, _)| *gen == self.generation) {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+async fn remove_cancel_entry(key: &str, generation: u64) {
+    let mut guard = translation_cancel_registry().lock().await;
+    if guard.get(key).is_some_and(|(gen, _)| *gen == generation) {
+        guard.remove(key);
+    }
+}
+
+/// 取消全部正在后台执行的字幕翻译任务（用于清理缓存或退出应用）
+pub async fn cancel_all_translations() {
+    let mut guard = translation_cancel_registry().lock().await;
+    for (_, (_, tx)) in guard.drain() {
+        let _ = tx.send(true);
+    }
+}
+
+/// 取消指定视频 cid 的后台字幕翻译任务
+pub async fn cancel_translation_for_cid(cid: i64) {
+    let prefix = format!("{cid}:");
+    let mut guard = translation_cancel_registry().lock().await;
+    let keys: Vec<String> = guard
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for k in keys {
+        if let Some((_, tx)) = guard.remove(&k) {
+            let _ = tx.send(true);
+        }
+    }
 }
 
 pub fn list_cached_subtitles_for_cid(
@@ -765,19 +824,39 @@ async fn translate_subtitles_progressive_inner(
     if !pending_batches.is_empty() {
         let shared_map = Arc::new(AsyncMutex::new(initial_map));
         let batches_arc = Arc::new(batches);
+        let cancel_key = format!("{cid}:{norm_src}:{norm_dst}");
+        let cancel_gen = next_cancel_gen();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        if let Some((_, prev_tx)) = translation_cancel_registry()
+            .lock()
+            .await
+            .insert(cancel_key.clone(), (cancel_gen, cancel_tx))
+        {
+            let _ = prev_tx.send(true);
+        }
+        let mut cancel_rx_loop = cancel_rx.clone();
+        let cancel_key_cleanup = cancel_key.clone();
         tokio::spawn(async move {
             let _guard = in_flight_guard;
+            let _cancel_guard = TranslationCancelGuard {
+                key: cancel_key,
+                generation: cancel_gen,
+            };
             let client_ref = &client;
             let endpoint_ref = endpoint.as_str();
             let api_key_ref = api_key_owned.as_str();
             let model_ref = model_name.as_str();
             let dst_ref = norm_dst.as_str();
             let batches_ref = Arc::clone(&batches_arc);
+            let cancel_rx_ref = &cancel_rx;
 
             let mut bg_stream = stream::iter(pending_batches)
                 .map(|idx| {
                     let batch_cues = batches_ref[idx].clone();
                     async move {
+                        if *cancel_rx_ref.borrow() {
+                            return (idx, Err("TRANSLATION_CANCELLED".to_string()));
+                        }
                         let res = match translate_batch(
                             client_ref,
                             endpoint_ref,
@@ -790,7 +869,13 @@ async fn translate_subtitles_progressive_inner(
                         {
                             Ok(v) => Ok(v),
                             Err(_) => {
+                                if *cancel_rx_ref.borrow() {
+                                    return (idx, Err("TRANSLATION_CANCELLED".to_string()));
+                                }
                                 tokio::time::sleep(Duration::from_millis(800)).await;
+                                if *cancel_rx_ref.borrow() {
+                                    return (idx, Err("TRANSLATION_CANCELLED".to_string()));
+                                }
                                 translate_batch(
                                     client_ref,
                                     endpoint_ref,
@@ -810,7 +895,22 @@ async fn translate_subtitles_progressive_inner(
             let mut failed_batches = 0usize;
             let mut last_error: Option<String> = None;
 
-            while let Some((idx, res)) = bg_stream.next().await {
+            loop {
+                let next_item = tokio::select! {
+                    _ = cancel_rx_loop.changed() => {
+                        if *cancel_rx_loop.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    item = bg_stream.next() => item,
+                };
+                let Some((idx, res)) = next_item else {
+                    break;
+                };
+                if *cancel_rx.borrow() {
+                    break;
+                }
                 match res {
                     Ok(translated) => {
                         let track = {
@@ -828,7 +928,15 @@ async fn translate_subtitles_progressive_inner(
                                 force_complete,
                             )
                         };
-                        let _ = write_cached_subtitle(&app_data_dir, &track);
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                        let dir_for_write = app_data_dir.clone();
+                        let track_for_write = track.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            write_cached_subtitle(&dir_for_write, &track_for_write)
+                        })
+                        .await;
                         let done = track.completed_batches + failed_batches >= total_batches;
                         if !done {
                             on_progress(SubtitleTranslationProgressEvent {
@@ -846,12 +954,21 @@ async fn translate_subtitles_progressive_inner(
                         }
                     }
                     Err(e) => {
+                        if e == "TRANSLATION_CANCELLED" {
+                            break;
+                        }
                         failed_batches += 1;
                         last_error = Some(e);
                     }
                 }
             }
             drop(bg_stream);
+
+            // 若已被取消（如清理缓存或退出），严禁重建缓存目录或回写旧结果
+            if *cancel_rx.borrow() {
+                remove_cancel_entry(&cancel_key_cleanup, cancel_gen).await;
+                return;
+            }
 
             let final_track = {
                 let map = shared_map.lock().await;
@@ -866,7 +983,15 @@ async fn translate_subtitles_progressive_inner(
                     Some(complete),
                 )
             };
-            let _ = write_cached_subtitle(&app_data_dir, &final_track);
+            let dir_for_write = app_data_dir.clone();
+            let final_clone = final_track.clone();
+            if !*cancel_rx.borrow() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    write_cached_subtitle(&dir_for_write, &final_clone)
+                })
+                .await;
+            }
+            remove_cancel_entry(&cancel_key_cleanup, cancel_gen).await;
             on_progress(SubtitleTranslationProgressEvent {
                 cid,
                 src_lang: norm_src,

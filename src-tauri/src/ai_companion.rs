@@ -205,11 +205,10 @@ pub fn write_cached_summary(
     let dir = ai_companion_cache_dir(app_data_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("创建 AI 伴读缓存目录失败: {e}"))?;
     let path = ai_companion_cache_path(app_data_dir, &resp.bvid, resp.cid, &resp.source_mode);
-    let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_string_pretty(resp)
         .map_err(|e| format!("序列化 AI 伴读缓存失败: {e}"))?;
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入 AI 伴读缓存临时文件失败: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("保存 AI 伴读缓存失败: {e}"))
+    crate::storage::atomic_write_bytes(&path, json.as_bytes())
+        .map_err(|e| format!("保存 AI 伴读缓存失败: {e}"))
 }
 
 /// 独立开关门禁：关闭时在任何网络或磁盘操作前硬拦截
@@ -769,7 +768,15 @@ pub async fn summarize_video(
         source_mode: source_mode.to_string(),
     };
 
-    let _ = write_cached_summary(app_data_dir, &resp);
+    let dir_for_write = app_data_dir.to_path_buf();
+    let resp_for_write = resp.clone();
+    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+        write_cached_summary(&dir_for_write, &resp_for_write)
+    })
+    .await
+    {
+        eprintln!("[ai_companion] 保存伴读缓存失败: {err}");
+    }
     Ok(resp)
 }
 

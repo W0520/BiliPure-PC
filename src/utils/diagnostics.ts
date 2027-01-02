@@ -202,7 +202,8 @@ export function buildFullDiagnosticText(
   return redactDiagnosticText(parts.join("\n"), ctx.extraSecrets ?? []);
 }
 
-export const GITHUB_ISSUES_URL = "https://github.com/W0520/BiliPure-PC/issues";
+import { GITHUB_ISSUES_URL as APP_GITHUB_ISSUES_URL } from "../config/appIdentity";
+export const GITHUB_ISSUES_URL = APP_GITHUB_ISSUES_URL;
 
 export function buildGithubBugReportUrl(
   backendReport: DiagnosticReport | null,

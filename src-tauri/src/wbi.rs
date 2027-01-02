@@ -54,7 +54,8 @@ pub struct WbiKeys {
 
 #[derive(Debug, Clone, Default)]
 pub struct WbiCache {
-    inner: Arc<RwLock<Option<WbiKeys>>>,
+    inner: Arc<RwLock<Option<(u64, WbiKeys)>>>,
+    version_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WbiCache {
@@ -64,7 +65,7 @@ impl WbiCache {
 
     pub async fn get_valid(&self) -> Option<WbiKeys> {
         let guard = self.inner.read().await;
-        if let Some(keys) = guard.as_ref() {
+        if let Some((_, keys)) = guard.as_ref() {
             let now = current_unix_secs();
             // 缓存 6 小时有效
             if now.saturating_sub(keys.updated_at) < 6 * 3600
@@ -77,18 +78,47 @@ impl WbiCache {
         None
     }
 
+    pub async fn get_valid_with_version(&self) -> Option<(u64, WbiKeys)> {
+        let guard = self.inner.read().await;
+        if let Some((ver, keys)) = guard.as_ref() {
+            let now = current_unix_secs();
+            if now.saturating_sub(keys.updated_at) < 6 * 3600
+                && !keys.img_key.is_empty()
+                && !keys.sub_key.is_empty()
+            {
+                return Some((*ver, keys.clone()));
+            }
+        }
+        None
+    }
+
     pub async fn set(&self, img_key: String, sub_key: String) {
+        let ver = self
+            .version_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let mut guard = self.inner.write().await;
-        *guard = Some(WbiKeys {
-            img_key,
-            sub_key,
-            updated_at: current_unix_secs(),
-        });
+        *guard = Some((
+            ver,
+            WbiKeys {
+                img_key,
+                sub_key,
+                updated_at: current_unix_secs(),
+            },
+        ));
     }
 
     pub async fn invalidate(&self) {
         let mut guard = self.inner.write().await;
         *guard = None;
+    }
+
+    /// 仅当当前缓存版本号仍等于调用方持有的版本时才失效，防止并发请求踩踏刚刷新的 WBI Key
+    pub async fn invalidate_if_version(&self, expected_ver: u64) {
+        let mut guard = self.inner.write().await;
+        if guard.as_ref().is_some_and(|(ver, _)| *ver == expected_ver) {
+            *guard = None;
+        }
     }
 }
 

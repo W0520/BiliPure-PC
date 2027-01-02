@@ -34,6 +34,10 @@ import { BiliImage } from "../components/BiliImage";
 import { DanmakuCanvas } from "../components/DanmakuCanvas";
 import { useMediaSession } from "../hooks/useMediaSession";
 import {
+  decideLiveMediaRecovery,
+  isStaleRoomResponse,
+} from "../utils/liveResilience";
+import {
   apiGetLiveDanmuHistory,
   apiGetLivePlayUrl,
   apiGetLiveRoomInfo,
@@ -294,14 +298,43 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
     };
   }, []);
 
-  // 加载房间详情与播放地址
+  const mountedRef = useRef(true);
+  // 进房、刷新与切换清晰度共用单一请求代次，杜绝跨操作旧响应覆写新房间
+  const playRequestSeqRef = useRef(0);
+  const mediaRecoverAttemptsRef = useRef(0);
+  const webFullscreenRef = useRef(false);
+  const systemFullscreenRef = useRef(false);
+  const alwaysOnTopRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // 仅当本直播间实例确实开启过全屏/置顶/网页全屏时才复位，严禁误伤其他标签页或主窗口
+      if (isTauriEnv()) {
+        if (systemFullscreenRef.current) {
+          void getCurrentWindow().setFullscreen(false).catch(() => {});
+        }
+        if (alwaysOnTopRef.current) {
+          void getCurrentWindow().setAlwaysOnTop(false).catch(() => {});
+        }
+      }
+      if (webFullscreenRef.current || systemFullscreenRef.current || alwaysOnTopRef.current) {
+        setImmersiveMode("none");
+      }
+    };
+  }, [setImmersiveMode]);
+
+  // 加载房间详情与播放地址（带请求代次守卫，防止快速切房旧响应覆写新房间）
   const loadRoom = useCallback(
     async (qnOverride?: number) => {
+      const seq = ++playRequestSeqRef.current;
       setLoading(true);
       setError(null);
       setStreamError(null);
       try {
         const info = await apiGetLiveRoomInfo(roomId, mockMode);
+        if (isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) return;
         setRoomInfo(info);
         setLiveStatus(info.liveStatus);
         setOnlineCount(info.online);
@@ -311,16 +344,21 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
         const targetQn = qnOverride ?? selectedQn;
         if (info.liveStatus === 1) {
           const play = await apiGetLivePlayUrl(info.roomId, targetQn, mockMode);
+          if (isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) return;
           setPlayData(play);
           setCandidateIdx(0);
+          mediaRecoverAttemptsRef.current = 0;
           if (play.currentQn > 0) setSelectedQn(play.currentQn);
         } else {
           setPlayData(null);
         }
       } catch (e: any) {
+        if (isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) return;
         setError(String(e?.message || e || "加载直播间信息失败"));
       } finally {
-        setLoading(false);
+        if (!isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) {
+          setLoading(false);
+        }
       }
     },
     [roomId, mockMode, selectedQn, tabId, updateTabTitle]
@@ -346,9 +384,9 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
     return () => window.clearInterval(timer);
   }, [isPlaying, isMockEnv]);
 
-  // 进房冷启动历史弹幕 + WS 实时订阅 + 卸载必停 WS
+  // 进房冷启动历史弹幕 + WS 实时订阅 + 卸载必停 WS（等待真实房间号就绪避免短号进房双启停）
   useEffect(() => {
-    const activeId = roomInfo?.roomId || roomId;
+    const activeId = roomInfo?.roomId;
     if (!activeId || activeId <= 0) return;
 
     let cancelled = false;
@@ -407,24 +445,27 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
       unlisten?.();
       void apiStopLiveDanmaku(activeId, mockMode).catch(() => {});
     };
-  }, [roomInfo?.roomId, roomId, mockMode, isMockEnv]);
+  }, [roomInfo?.roomId, mockMode, isMockEnv]);
 
   // WS 断开时降级为低频历史弹幕兜底轮询（每 8 秒）
   useEffect(() => {
     if (wsStatus !== "disconnected") return;
-    const activeId = roomInfo?.roomId || roomId;
+    const activeId = roomInfo?.roomId;
     if (!activeId) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
       void apiGetLiveDanmuHistory(activeId, mockMode)
         .then((hist) => {
-          if (hist.length > 0) {
-            setChatMessages((prev) => mergeLiveChatBatch(prev, hist));
-          }
+          if (cancelled || !hist.length) return;
+          setChatMessages((prev) => mergeLiveChatBatch(prev, hist));
         })
         .catch(() => {});
     }, 8000);
-    return () => window.clearInterval(timer);
-  }, [wsStatus, roomInfo?.roomId, roomId, mockMode]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [wsStatus, roomInfo?.roomId, mockMode]);
 
   // 挂载 HLS 代理流
   const candidates = playData?.candidates || [];
@@ -507,6 +548,9 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
         video.muted = muted;
         void video.play().catch(() => {});
       });
+      hls.on(Hls.Events.FRAG_LOADED, () => {
+        mediaRecoverAttemptsRef.current = 0;
+      });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
         const safeHost = extractSafeHost(activeCandidate?.url) || "-";
@@ -524,13 +568,31 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
           }
           setStreamError("直播流网络异常，请检查网络或点击重试拉流");
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-          return;
+          const decision = decideLiveMediaRecovery(mediaRecoverAttemptsRef.current, 2);
+          mediaRecoverAttemptsRef.current = decision.nextAttempts;
+          if (decision.action === "recover") {
+            hls.recoverMediaError();
+            return;
+          }
+          if (decision.action === "swap_and_recover") {
+            hls.swapAudioCodec();
+            hls.recoverMediaError();
+            return;
+          }
+          if (candidateIdx + 1 < candidates.length) {
+            mediaRecoverAttemptsRef.current = 0;
+            setCandidateIdx((i) => i + 1);
+            return;
+          }
+          setStreamError("直播流解码多次异常，已停止自动重试，请尝试切换路线或清晰度");
         } else {
           setStreamError("直播流解码失败，已尝试切换备用路线");
         }
         setIsBuffering(false);
         hls.destroy();
+        if (hlsRef.current === hls) {
+          hlsRef.current = null;
+        }
       });
       return () => {
         hls.destroy();
@@ -635,12 +697,16 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
   const handleSwitchQuality = async (qn: number) => {
     setShowQnPopover(false);
     setSelectedQn(qn);
+    const seq = ++playRequestSeqRef.current;
     try {
       const play = await apiGetLivePlayUrl(realRoomId, qn, mockMode);
+      if (isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) return;
+      mediaRecoverAttemptsRef.current = 0;
       setPlayData(play);
       setCandidateIdx(0);
       showToast("已切换直播清晰度", "success");
     } catch (e: any) {
+      if (isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) return;
       showToast(`切换清晰度失败：${String(e?.message || e)}`, "error");
     }
   };
@@ -682,12 +748,14 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
 
   const handleToggleWebFullscreen = () => {
     const next = !webFullscreen;
+    webFullscreenRef.current = next;
     setWebFullscreen(next);
     setImmersiveMode(next ? "web-fullscreen" : "none");
   };
 
   const handleToggleSystemFullscreen = async () => {
     const next = !systemFullscreen;
+    systemFullscreenRef.current = next;
     setSystemFullscreen(next);
     setImmersiveMode(next ? "system-fullscreen" : "none");
     if (isTauriEnv()) {
@@ -701,6 +769,7 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
 
   const handleToggleAlwaysOnTop = async () => {
     const next = !alwaysOnTopMini;
+    alwaysOnTopRef.current = next;
     setAlwaysOnTopMini(next);
     setImmersiveMode(next ? "mini-ontop" : "none");
     if (isTauriEnv()) {
