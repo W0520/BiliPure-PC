@@ -695,6 +695,7 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
   };
 
   const handleSwitchQuality = async (qn: number) => {
+    const prevQn = selectedQn;
     setShowQnPopover(false);
     setSelectedQn(qn);
     const seq = ++playRequestSeqRef.current;
@@ -707,6 +708,7 @@ export const LiveRoomView: React.FC<LiveRoomViewProps> = ({
       showToast("已切换直播清晰度", "success");
     } catch (e: any) {
       if (isStaleRoomResponse(seq, playRequestSeqRef.current, !mountedRef.current)) return;
+      setSelectedQn(prevQn);
       showToast(`切换清晰度失败：${String(e?.message || e)}`, "error");
     }
   };

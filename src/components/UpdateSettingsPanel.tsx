@@ -46,7 +46,7 @@ export const UpdateSettingsPanel: React.FC = () => {
   const { showToast, latestUpdateResult, setLatestUpdateResult } = useAppStore();
   const { data: localData, updateSettings } = useLocalStore();
   const autoCheckUpdate = localData.settings.autoCheckUpdate !== false;
-  const currentVersion = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+  const currentVersion = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
   const buildTime = typeof __BUILD_TIME__ !== "undefined" ? __BUILD_TIME__ : "";
 
   const [checking, setChecking] = useState(false);

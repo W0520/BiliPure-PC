@@ -1,6 +1,6 @@
 [package]
 name = "bilipure-pc"
-version = "0.5.0"
+version = "0.5.1"
 description = "BiliPure PC - 轻量纯净的 Bilibili 第三方桌面客户端"
 license = "GPL-3.0-only"
 authors = ["BiliPure"]

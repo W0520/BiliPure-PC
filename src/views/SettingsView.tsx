@@ -2525,7 +2525,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
               </div>
             </div>
             <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-[var(--accent-soft)] text-[var(--accent)]">
-              v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0"}
+              v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1"}
             </span>
           </div>
 
@@ -2592,7 +2592,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
               data-testid="btn-report-bug-github"
               onClick={async () => {
                 try {
-                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
                   const report = await apiGetDiagnosticReport();
                   const appSnap = useAppStore.getState();
                   const url = buildGithubBugReportUrl(report, {
@@ -2643,7 +2643,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
               onClick={async () => {
                 setExportingDiag(true);
                 try {
-                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
                   const report = await apiGetDiagnosticReport();
                   const appSnap = useAppStore.getState();
                   const text = buildFullDiagnosticText(report, {
@@ -2687,7 +2687,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
               data-testid="btn-copy-diagnostics"
               onClick={async () => {
                 try {
-                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
                   const report = await apiGetDiagnosticReport();
                   const appSnap = useAppStore.getState();
                   const text = buildFullDiagnosticText(report, {
@@ -2721,7 +2721,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
               data-testid="btn-copy-version-env"
               onClick={async () => {
                 try {
-                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+                  const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
                   const appSnap = useAppStore.getState();
                   const summary = buildVersionEnvText({
                     appVersion: appVer,
@@ -2762,7 +2762,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialSection }) =>
             data-testid="settings-app-version"
             className="pt-2 pb-1 text-center text-[11px] text-[var(--text-muted)] select-text"
           >
-            BiliPure PC v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0"}
+            BiliPure PC v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1"}
             {typeof __BUILD_TIME__ !== "undefined" ? ` · 构建时间 ${__BUILD_TIME__}` : ""}
           </footer>
         )}

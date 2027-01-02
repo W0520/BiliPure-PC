@@ -14,7 +14,7 @@ body:
     id: version
     attributes:
       label: 客户端版本
-      placeholder: 例如：v0.5.0
+      placeholder: 例如：v0.5.1
     validations:
       required: true
 

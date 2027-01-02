@@ -156,6 +156,32 @@ import {
   type VideoRotationDeg,
 } from "../utils/videoTransform";
 
+function computeVideoBufferedSec(videoEl: HTMLVideoElement | null): number {
+  if (!videoEl) return 0;
+  try {
+    const ranges = videoEl.buffered;
+    if (!ranges || ranges.length === 0) return 0;
+    const ct = videoEl.currentTime || 0;
+    for (let i = 0; i < ranges.length; i++) {
+      const s = ranges.start(i);
+      const e = ranges.end(i);
+      if (ct >= s && ct <= e) return Math.max(0, Number((e - ct).toFixed(1)));
+    }
+    return Math.max(0, Number((ranges.end(ranges.length - 1) - ct).toFixed(1)));
+  } catch {
+    return 0;
+  }
+}
+
+function hasVideoBufferedData(videoEl: HTMLVideoElement | null): boolean {
+  if (!videoEl) return false;
+  try {
+    return videoEl.buffered.length > 0 && videoEl.buffered.end(0) > 0;
+  } catch {
+    return false;
+  }
+}
+
 interface Props {
   bvid: string;
   aid: number;
@@ -1192,15 +1218,7 @@ export const VideoPlayer: React.FC<Props> = ({
         networkState: v.networkState,
         videoWidth: v.videoWidth,
         videoHeight: v.videoHeight,
-        bufferedSec:
-          v.buffered.length > 0
-            ? Math.max(
-                0,
-                Number(
-                  (v.buffered.end(v.buffered.length - 1) - (v.currentTime || 0)).toFixed(1)
-                )
-              )
-            : 0,
+        bufferedSec: computeVideoBufferedSec(v),
         videoChunks: videoChunksLoadedRef.current,
         audioChunks: audioChunksLoadedRef.current,
         mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
@@ -1220,7 +1238,7 @@ export const VideoPlayer: React.FC<Props> = ({
           activeVideoHost: activeTrackMetaRef.current.videoHost,
           activeAudioHost: activeTrackMetaRef.current.audioHost,
           activeCodecKind: activeCodecKindRef.current,
-          hasBufferedData: v.buffered.length > 0 && v.buffered.end(0) > 0,
+          hasBufferedData: hasVideoBufferedData(v),
           videoChunksLoaded: videoChunksLoadedRef.current,
           audioChunksLoaded: audioChunksLoadedRef.current,
         });
@@ -1259,15 +1277,7 @@ export const VideoPlayer: React.FC<Props> = ({
         networkState: videoEl?.networkState ?? 0,
         videoWidth: videoEl?.videoWidth ?? 0,
         videoHeight: videoEl?.videoHeight ?? 0,
-        bufferedSec:
-          videoEl && videoEl.buffered.length > 0
-            ? Math.max(
-                0,
-                Number(
-                  (videoEl.buffered.end(videoEl.buffered.length - 1) - (videoEl.currentTime || 0)).toFixed(1)
-                )
-              )
-            : 0,
+        bufferedSec: computeVideoBufferedSec(videoEl),
         videoChunks: videoChunksLoadedRef.current,
         audioChunks: audioChunksLoadedRef.current,
         mseSupport: formatMseSupport(probeEnvironmentCodecSupport()),
@@ -1375,21 +1385,6 @@ export const VideoPlayer: React.FC<Props> = ({
     let nativeErrHandler: (() => void) | null = null;
 
     const mseSupportText = formatMseSupport(probeEnvironmentCodecSupport());
-    const computeBufferedSec = (): number => {
-      try {
-        const ranges = videoEl.buffered;
-        if (!ranges || ranges.length === 0) return 0;
-        const ct = videoEl.currentTime || 0;
-        for (let i = 0; i < ranges.length; i++) {
-          const s = ranges.start(i);
-          const e = ranges.end(i);
-          if (ct >= s && ct <= e) return Math.max(0, e - ct);
-        }
-        return Math.max(0, ranges.end(ranges.length - 1) - ct);
-      } catch {
-        return 0;
-      }
-    };
     const reportSnapshot = (opts: {
       hasFrame: boolean;
       isBuffering: boolean;
@@ -1410,7 +1405,7 @@ export const VideoPlayer: React.FC<Props> = ({
         networkState: videoEl.networkState,
         videoWidth: videoEl.videoWidth,
         videoHeight: videoEl.videoHeight,
-        bufferedSec: computeBufferedSec(),
+        bufferedSec: computeVideoBufferedSec(videoEl),
         videoChunks: videoChunksLoadedRef.current,
         audioChunks: audioChunksLoadedRef.current,
         mseSupport: mseSupportText,

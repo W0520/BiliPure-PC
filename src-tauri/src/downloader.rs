@@ -466,6 +466,8 @@ impl DownloadManager {
     }
 
     pub async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), String> {
+        // 与 start_task 串行互斥，防止同毫秒并发重启与删除交错
+        let _start_guard = self.start_lock.lock().await;
         self.cancel_and_wait_task(task_id, true).await;
         self.proxy.unregister_local_file(task_id).await;
         if let Some(removed) = self.storage.remove_download_task(task_id).await? {

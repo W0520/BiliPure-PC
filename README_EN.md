@@ -77,7 +77,7 @@ Full details on future signing scope, reproducible GitHub Actions builds, manual
 
 ## Documentation & Notices
 
-- Version: `0.5.0` — the latest published binary release is [`v0.5.0`](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.0). The `main` branch additionally includes Whisper 404 friendly error messaging and direct audio fallback improvements, which will be bundled in the next release. For `v0.5.0` integrity verification, please rely on the exact SHA-256 published on the GitHub Release page (no legacy `v0.3.1` VirusTotal or 123pan links are listed in this README).
+- Version: `0.5.1` — the latest binary release is [`v0.5.1`](https://github.com/W0520/BiliPure-PC/releases/tag/v0.5.1). This release includes deep security and stability hardening across the repository (local media proxy streaming and concurrency controls, asynchronous downloader lifecycle refactoring, live danmaku storm protection, atomic concurrent storage writes, cancellation and timeout guards for Whisper/subtitle translation, streaming SHA-256 updater verification with rollback, and strengthened playback state machines and CI release gates). Please verify installers and portable archives against the exact `SHA256SUMS.txt` published on the GitHub Release page.
 - Code Signing Policy: [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)
 - Contributing: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - Third-Party Notices: [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)

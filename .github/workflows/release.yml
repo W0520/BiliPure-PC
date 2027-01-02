@@ -65,9 +65,10 @@ jobs:
           }
           $cargoVer = $Matches[1]
 
-          $pkgLock = Get-Content -LiteralPath "package-lock.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-          $pkgLockVer = [string]$pkgLock.version
-          $pkgLockRootVer = [string]$pkgLock.packages."".version
+          $pkgLockVer = (node -e "const j=JSON.parse(require('fs').readFileSync('package-lock.json','utf8')); process.stdout.write(String(j.version || ''));").Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Failed to parse version from package-lock.json" }
+          $pkgLockRootVer = (node -e "const j=JSON.parse(require('fs').readFileSync('package-lock.json','utf8')); process.stdout.write(String((j.packages && j.packages[''] && j.packages[''].version) || ''));").Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Failed to parse packages[''].version from package-lock.json" }
 
           $cargoLockText = Get-Content -LiteralPath "src-tauri/Cargo.lock" -Raw -Encoding UTF8
           if ($cargoLockText -notmatch '(?ms)^\[\[package\]\]\s*\r?\nname\s*=\s*"bilipure-pc"\s*\r?\nversion\s*=\s*"([^"]+)"') {

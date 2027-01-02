@@ -2525,7 +2525,7 @@ export interface UpdateProgressEvent {
 
 export async function apiCheckGithubUpdate(): Promise<UpdateCheckResult> {
   if (!isTauriEnv()) {
-    const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+    const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
     return {
       currentVersion: appVer,
       latestVersion: appVer,

@@ -124,7 +124,7 @@ export const LeftRail: React.FC = () => {
   };
 
   const buildFeedbackContext = async () => {
-    const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.0";
+    const appVer = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1";
     const [report, ffmpeg] = await Promise.all([
       apiGetDiagnosticReport(),
       apiGetFfmpegStatus(),

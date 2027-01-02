@@ -12,7 +12,7 @@ const buildTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.get
 export default defineConfig({
   plugins: [react()],
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version || "0.2.0"),
+    __APP_VERSION__: JSON.stringify(pkg.version || "0.5.1"),
     __BUILD_TIME__: JSON.stringify(buildTime),
   },
   clearScreen: false,
